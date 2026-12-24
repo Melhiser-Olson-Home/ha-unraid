@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import re
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Final
@@ -27,6 +28,7 @@ from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from unraid_api import format_bytes
 
+from .array_operation import ArrayOperationKind
 from .const import (
     CONF_UPS_CAPACITY_VA,
     CONF_UPS_NOMINAL_POWER,
@@ -38,13 +40,26 @@ from .coordinator import (
     UnraidInfraCoordinator,
     UnraidStorageCoordinator,
     UnraidSystemCoordinator,
+    find_container,
+    find_vm,
 )
+from .docker_entities import DockerEntityKind
 from .entity import (
     UnraidBaseEntity,
     UnraidCoordinator,
     async_add_dynamic_resource_entities,
+    async_delegate_entity_id_changed,
     deduplicate_disks,
 )
+from .monitoring import (
+    CONTAINER_UPDATES_COUNT_RESOURCE_ID,
+    DOCKER_TOTAL_CPU_RESOURCE_ID,
+    DOCKER_TOTAL_MEMORY_BYTES_RESOURCE_ID,
+    DOCKER_TOTAL_MEMORY_PCT_RESOURCE_ID,
+    TEMPERATURE_AVERAGE_RESOURCE_ID,
+    system_temperature_resource_id,
+)
+from .vm_entities import VmEntityKind
 
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
@@ -498,7 +513,7 @@ class SystemTemperatureSensor(UnraidSensorEntity[UnraidSystemCoordinator]):
             coordinator=coordinator,
             server_uuid=server_uuid,
             server_name=server_name,
-            resource_id=f"temp_{sensor.id}",
+            resource_id=system_temperature_resource_id(sensor.id),
             name=f"Temperature {sensor_name}",
         )
 
@@ -568,7 +583,7 @@ class TemperatureAverageSensor(UnraidSensorEntity[UnraidSystemCoordinator]):
             coordinator=coordinator,
             server_uuid=server_uuid,
             server_name=server_name,
-            resource_id="temperature_average",
+            resource_id=TEMPERATURE_AVERAGE_RESOURCE_ID,
             name="Temperature Average",
         )
 
@@ -962,7 +977,7 @@ class ContainerUpdatesCountSensor(UnraidSensorEntity[UnraidSystemCoordinator]):
             coordinator=coordinator,
             server_uuid=server_uuid,
             server_name=server_name,
-            resource_id="container_updates_count",
+            resource_id=CONTAINER_UPDATES_COUNT_RESOURCE_ID,
             name="Container Updates Available",
         )
 
@@ -972,7 +987,7 @@ class ContainerUpdatesCountSensor(UnraidSensorEntity[UnraidSystemCoordinator]):
         data: UnraidSystemData | None = self.coordinator.data
         if data is None:
             return None
-        return sum(1 for c in data.containers if c.isUpdateAvailable is True)
+        return sum(data.container_update_available(c) is True for c in data.containers)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
@@ -981,7 +996,9 @@ class ContainerUpdatesCountSensor(UnraidSensorEntity[UnraidSystemCoordinator]):
         if data is None:
             return {}
         updatable = [
-            c.name.lstrip("/") for c in data.containers if c.isUpdateAvailable is True
+            c.name.lstrip("/")
+            for c in data.containers
+            if data.container_update_available(c) is True
         ]
         return {"containers": updatable} if updatable else {}
 
@@ -1321,6 +1338,62 @@ class ParityProgressSensor(UnraidSensorEntity[UnraidStorageCoordinator]):
         return data.parity_status.progress
 
 
+class ArrayOperationSensor(UnraidSensorEntity[UnraidStorageCoordinator]):
+    """Sensor that identifies the work in progress on the array."""
+
+    _attr_translation_key = "array_operation"
+    _attr_device_class = SensorDeviceClass.ENUM
+
+    def __init__(
+        self, coordinator: UnraidStorageCoordinator, server_uuid: str, server_name: str
+    ) -> None:
+        """Initialize the array operation sensor."""
+        super().__init__(
+            coordinator, server_uuid, server_name, "array_operation", "Array operation"
+        )
+        self._attr_options = [kind.value for kind in ArrayOperationKind]
+
+    @property
+    def native_value(self) -> str | None:
+        """Return the kind of operation reported by the server."""
+        data: UnraidStorageData | None = self.coordinator.data
+        return data.operation.kind if data else None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Expose the server action and pause state."""
+        data: UnraidStorageData | None = self.coordinator.data
+        if data is None:
+            return {}
+        return {"action": data.operation.action, "paused": data.operation.paused}
+
+
+class ArrayOperationProgressSensor(UnraidSensorEntity[UnraidStorageCoordinator]):
+    """Sensor for the server-reported progress of the active operation."""
+
+    _attr_translation_key = "array_operation_progress"
+    _attr_native_unit_of_measurement = UnitOfRatio.PERCENTAGE
+    _attr_state_class = SensorStateClass.MEASUREMENT
+
+    def __init__(
+        self, coordinator: UnraidStorageCoordinator, server_uuid: str, server_name: str
+    ) -> None:
+        """Initialize the array operation progress sensor."""
+        super().__init__(
+            coordinator,
+            server_uuid,
+            server_name,
+            "array_operation_progress",
+            "Array operation progress",
+        )
+
+    @property
+    def native_value(self) -> int | None:
+        """Return progress when the server reports active work."""
+        data: UnraidStorageData | None = self.coordinator.data
+        return data.operation.progress if data else None
+
+
 class LastParityCheckDateSensor(UnraidSensorEntity[UnraidStorageCoordinator]):
     """Last parity check date sensor with history details as attributes."""
 
@@ -1493,6 +1566,10 @@ class DiskTemperatureSensor(UnraidSensorEntity[UnraidStorageCoordinator]):
             attrs["warning_temp"] = disk.warning
         if disk.critical is not None:
             attrs["critical_temp"] = disk.critical
+        if disk.rotational is not None:
+            attrs["rotational"] = disk.rotational
+        if disk.transport is not None:
+            attrs["transport"] = disk.transport
         return attrs
 
 
@@ -2052,6 +2129,10 @@ class UPSEnergySensor(UnraidSensorEntity[UnraidSystemCoordinator], RestoreEntity
         )
         self._attr_translation_placeholders = {"name": self._ups_name}
 
+    def async_entity_id_changed(self, old_entity_id: str) -> None:
+        """Change the entity ID in place; restore state moves with it."""
+        async_delegate_entity_id_changed(super(), old_entity_id)
+
     async def async_added_to_hass(self) -> None:
         """Restore previous energy value when entity is added."""
         await super().async_added_to_hass()
@@ -2301,6 +2382,45 @@ def parse_docker_mem_usage(mem_usage: str | None) -> tuple[int | None, int | Non
     return (_parse_size_to_bytes(parts[0]), _parse_size_to_bytes(parts[1]))
 
 
+def _running_container_stats(
+    data: UnraidSystemData | None,
+    all_stats: dict[str, DockerContainerStats],
+) -> list[DockerContainerStats] | None:
+    """Get a complete snapshot for current running containers."""
+    if data is None:
+        return None
+    valid_ids = {container.id for container in data.containers if container.is_running}
+    if not valid_ids:
+        return None
+    readings: list[DockerContainerStats] = []
+    for container_id in valid_ids:
+        stats = all_stats.get(container_id)
+        if stats is None:
+            return None
+        readings.append(stats)
+    return readings
+
+
+def _docker_memory_used(
+    data: UnraidSystemData | None,
+    all_stats: dict[str, DockerContainerStats],
+) -> int | None:
+    """Sum actual bytes only when every running container has a usage reading."""
+    readings = _running_container_stats(data, all_stats)
+    if readings is None:
+        return None
+    total_used = 0
+    for stats in readings:
+        try:
+            used, _limit = parse_docker_mem_usage(stats.memUsage)
+        except OverflowError:
+            return None
+        if used is None:
+            return None
+        total_used += used
+    return total_used
+
+
 class _ContainerStatsMixin:
     """
     Shared lookup logic for per-container WebSocket stat sensors.
@@ -2323,14 +2443,12 @@ class _ContainerStatsMixin:
 
     def _get_current_stats(self) -> DockerContainerStats | None:
         """Resolve stats via a fresh container ID lookup from coordinator data."""
-        data: UnraidSystemData | None = self.coordinator.data  # type: ignore[attr-defined]
-        if data is not None:
-            for container in data.containers:
-                if container.name.lstrip("/") == self._container_name:
-                    stats = self._ws_manager.container_stats.stats.get(container.id)  # type: ignore[attr-defined]
-                    if stats is not None:
-                        return stats
-        return self._ws_manager.container_stats.stats.get(self._container_id)  # type: ignore[attr-defined]
+        container = find_container(self.coordinator.data, self._container_name)
+        if container is not None:
+            stats = self._ws_manager.container_stats.stats.get(container.id)
+            if stats is not None:
+                return stats
+        return self._ws_manager.container_stats.stats.get(self._container_id)
 
     def _is_container_stopped(self) -> bool:
         """
@@ -2340,13 +2458,8 @@ class _ContainerStatsMixin:
         without this check their sensors would show "unknown" (never started)
         or the last value streamed before they stopped (stale).
         """
-        data: UnraidSystemData | None = self.coordinator.data  # type: ignore[attr-defined]
-        if data is None:
-            return False
-        for container in data.containers:
-            if container.name.lstrip("/") == self._container_name:
-                return not container.is_running
-        return False
+        container = find_container(self.coordinator.data, self._container_name)
+        return container is not None and not container.is_running
 
 
 class ContainerCpuSensor(
@@ -2377,7 +2490,7 @@ class ContainerCpuSensor(
             coordinator=coordinator,
             server_uuid=server_uuid,
             server_name=server_name,
-            resource_id=f"container_{container_name}_cpu",
+            resource_id=DockerEntityKind.CPU.resource_id(container_name),
             name=f"Container {container_name} CPU",
         )
         self._attr_translation_placeholders = {
@@ -2435,7 +2548,7 @@ class ContainerMemoryUsageSensor(
             coordinator=coordinator,
             server_uuid=server_uuid,
             server_name=server_name,
-            resource_id=f"container_{container_name}_memory",
+            resource_id=DockerEntityKind.MEMORY.resource_id(container_name),
             name=f"Container {container_name} Memory",
         )
         self._attr_translation_placeholders = {
@@ -2481,7 +2594,7 @@ class ContainerMemoryPercentSensor(
             coordinator=coordinator,
             server_uuid=server_uuid,
             server_name=server_name,
-            resource_id=f"container_{container_name}_memory_pct",
+            resource_id=DockerEntityKind.MEMORY_PCT.resource_id(container_name),
             name=f"Container {container_name} Memory %",
         )
         self._attr_translation_placeholders = {
@@ -2529,7 +2642,7 @@ class ContainerMemoryUsedSensor(
             coordinator=coordinator,
             server_uuid=server_uuid,
             server_name=server_name,
-            resource_id=f"container_{container_name}_memory_used",
+            resource_id=DockerEntityKind.MEMORY_USED.resource_id(container_name),
             name=f"Container {container_name} Memory Used",
         )
         self._attr_translation_placeholders = {
@@ -2578,7 +2691,7 @@ class ContainerMemoryLimitSensor(
             coordinator=coordinator,
             server_uuid=server_uuid,
             server_name=server_name,
-            resource_id=f"container_{container_name}_memory_limit",
+            resource_id=DockerEntityKind.MEMORY_LIMIT.resource_id(container_name),
             name=f"Container {container_name} Memory Limit",
         )
         self._attr_translation_placeholders = {
@@ -2603,7 +2716,7 @@ class ContainerMemoryLimitSensor(
 
 
 class DockerTotalCpuSensor(UnraidBaseEntity[UnraidSystemCoordinator], SensorEntity):
-    """Total Docker CPU usage sensor (sum of all containers, WebSocket-powered)."""
+    """Docker CPU usage as a share of host capacity, powered by WebSocket stats."""
 
     _attr_translation_key = "docker_total_cpu"
     _attr_native_unit_of_measurement = UnitOfRatio.PERCENTAGE
@@ -2623,34 +2736,35 @@ class DockerTotalCpuSensor(UnraidBaseEntity[UnraidSystemCoordinator], SensorEnti
             coordinator=coordinator,
             server_uuid=server_uuid,
             server_name=server_name,
-            resource_id="docker_total_cpu",
+            resource_id=DOCKER_TOTAL_CPU_RESOURCE_ID,
             name="Docker Total CPU",
         )
 
     @property
     def native_value(self) -> float | None:
-        """Return sum of CPU usage across currently active containers."""
-        all_stats = self._ws_manager.container_stats.stats
-        if not all_stats:
-            return None
+        """Return Docker CPU use as a percentage of the whole host."""
         data: UnraidSystemData | None = self.coordinator.data
-        if data is not None:
-            # Running containers only: stats of stopped containers linger in
-            # the snapshot (the stream stops sending them) and would otherwise
-            # keep counting toward the total forever.
-            valid_ids = {c.id for c in data.containers if c.is_running}
-            values = [
-                s.cpuPercent
-                for cid, s in all_stats.items()
-                if cid in valid_ids and s.cpuPercent is not None
-            ]
-        else:
-            values = [
-                s.cpuPercent for s in all_stats.values() if s.cpuPercent is not None
-            ]
-        if not values:
+        if data is None:
             return None
-        return round(sum(values), 2)
+        # Unraid reports physical cores separately; Docker's scale uses threads.
+        logical_cpus = data.info.cpu_threads
+        if logical_cpus is None or logical_cpus <= 0 or not math.isfinite(logical_cpus):
+            return None
+        readings = _running_container_stats(
+            data, self._ws_manager.container_stats.stats
+        )
+        if readings is None:
+            return None
+        total_cpu = 0.0
+        for stats in readings:
+            value = stats.cpuPercent
+            if value is None or value < 0 or not math.isfinite(value):
+                return None
+            total_cpu += value
+        if not math.isfinite(total_cpu):
+            return None
+        # Samples arrive independently; bound transiently inconsistent totals.
+        return round(min(100.0, total_cpu / logical_cpus), 2)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
@@ -2661,46 +2775,10 @@ class DockerTotalCpuSensor(UnraidBaseEntity[UnraidSystemCoordinator], SensorEnti
         return {"container_count": len(self._ws_manager.container_stats.stats)}
 
 
-def _docker_total_memory_used(
-    coordinator: UnraidSystemCoordinator, ws_manager: UnraidWebSocketManager
-) -> int | None:
-    """
-    Return bytes of memory used by all running containers.
-
-    Sums each container's used bytes from its ``memUsage`` string. The
-    per-container ``memPercent`` can't be summed: Docker reports it relative
-    to that container's own memory limit, not to system RAM.
-    """
-    all_stats = ws_manager.container_stats.stats
-    if not all_stats:
-        return None
-    data: UnraidSystemData | None = coordinator.data
-    if data is not None:
-        valid_ids = {c.id for c in data.containers if c.is_running}
-        stats = [s for cid, s in all_stats.items() if cid in valid_ids]
-    else:
-        stats = list(all_stats.values())
-    used = [parse_docker_mem_usage(s.memUsage)[0] for s in stats]
-    values = [u for u in used if u is not None]
-    if not values:
-        return None
-    return sum(values)
-
-
-def _docker_container_count(
-    coordinator: UnraidSystemCoordinator, ws_manager: UnraidWebSocketManager
-) -> dict[str, Any]:
-    """Return running container count as a state attribute."""
-    data: UnraidSystemData | None = coordinator.data
-    if data is not None:
-        return {"container_count": sum(1 for c in data.containers if c.is_running)}
-    return {"container_count": len(ws_manager.container_stats.stats)}
-
-
 class DockerTotalMemoryPercentSensor(
     UnraidBaseEntity[UnraidSystemCoordinator], SensorEntity
 ):
-    """Share of system RAM used by all containers (WebSocket-powered)."""
+    """Docker memory usage as a share of host RAM, powered by WebSocket stats."""
 
     _attr_translation_key = "docker_total_memory_percent"
     _attr_native_unit_of_measurement = UnitOfRatio.PERCENTAGE
@@ -2720,31 +2798,37 @@ class DockerTotalMemoryPercentSensor(
             coordinator=coordinator,
             server_uuid=server_uuid,
             server_name=server_name,
-            resource_id="docker_total_memory_pct",
+            resource_id=DOCKER_TOTAL_MEMORY_PCT_RESOURCE_ID,
             name="Docker Total Memory %",
         )
 
     @property
     def native_value(self) -> float | None:
-        """Return container memory used as a percentage of system RAM."""
+        """Return actual Docker memory use as a percentage of host RAM."""
         data: UnraidSystemData | None = self.coordinator.data
-        if data is None or not data.metrics.memory_total:
+        if data is None:
             return None
-        used = _docker_total_memory_used(self.coordinator, self._ws_manager)
+        total_memory = data.metrics.memory_total
+        if total_memory is None or total_memory <= 0 or not math.isfinite(total_memory):
+            return None
+        used = _docker_memory_used(data, self._ws_manager.container_stats.stats)
         if used is None:
             return None
-        return round(used / data.metrics.memory_total * 100, 2)
+        return round(min(100.0, used / total_memory * 100), 2)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         """Return running container count as attribute."""
-        return _docker_container_count(self.coordinator, self._ws_manager)
+        data: UnraidSystemData | None = self.coordinator.data
+        if data is not None:
+            return {"container_count": sum(1 for c in data.containers if c.is_running)}
+        return {"container_count": len(self._ws_manager.container_stats.stats)}
 
 
 class DockerTotalMemoryBytesSensor(
     UnraidBaseEntity[UnraidSystemCoordinator], SensorEntity
 ):
-    """Total memory used by all containers in bytes (WebSocket-powered)."""
+    """Total Docker memory used in bytes from running container usage."""
 
     _attr_translation_key = "docker_total_memory_bytes"
     _attr_device_class = SensorDeviceClass.DATA_SIZE
@@ -2766,19 +2850,24 @@ class DockerTotalMemoryBytesSensor(
             coordinator=coordinator,
             server_uuid=server_uuid,
             server_name=server_name,
-            resource_id="docker_total_memory_bytes",
+            resource_id=DOCKER_TOTAL_MEMORY_BYTES_RESOURCE_ID,
             name="Docker Total Memory Used",
         )
 
     @property
     def native_value(self) -> int | None:
-        """Return total memory used by running containers in bytes."""
-        return _docker_total_memory_used(self.coordinator, self._ws_manager)
+        """Return the same complete byte total used by Docker memory percentage."""
+        return _docker_memory_used(
+            self.coordinator.data, self._ws_manager.container_stats.stats
+        )
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         """Return running container count as attribute."""
-        return _docker_container_count(self.coordinator, self._ws_manager)
+        data: UnraidSystemData | None = self.coordinator.data
+        if data is not None:
+            return {"container_count": sum(1 for c in data.containers if c.is_running)}
+        return {"container_count": len(self._ws_manager.container_stats.stats)}
 
 
 # =============================================================================
@@ -3162,8 +3251,7 @@ class ParityElapsedSensor(UnraidSensorEntity[UnraidStorageCoordinator]):
         data: UnraidStorageData | None = self.coordinator.data
         if data is None or data.parity_status is None:
             return None
-        # Return 0 when no check is running (elapsed is None)
-        return data.parity_status.elapsed or 0
+        return data.parity_status.elapsed
 
 
 class ParityEstimatedSensor(UnraidSensorEntity[UnraidStorageCoordinator]):
@@ -3197,8 +3285,7 @@ class ParityEstimatedSensor(UnraidSensorEntity[UnraidStorageCoordinator]):
         data: UnraidStorageData | None = self.coordinator.data
         if data is None or data.parity_status is None:
             return None
-        # Return 0 when no check is running (estimated is None)
-        return data.parity_status.estimated or 0
+        return data.parity_status.estimated
 
 
 # =============================================================================
@@ -3469,7 +3556,7 @@ def _create_disk_sensors(
     server_uuid: str,
     server_name: str,
 ) -> list[SensorEntity]:
-    """Create disk, share, and flash sensor entities from storage data."""
+    """Create disk and flash sensor entities from storage data."""
     if not storage_coordinator.data:
         return []
 
@@ -3493,13 +3580,15 @@ def _create_disk_sensors(
             DiskErrorCountSensor(storage_coordinator, server_uuid, server_name, disk)
         )
 
-    # Share sensors
-    for share in data.shares or []:
-        entities.append(
-            ShareUsageSensor(storage_coordinator, server_uuid, server_name, share)
-        )
-
     return entities
+
+
+def _get_shares(storage_coordinator: UnraidStorageCoordinator) -> list[Share]:
+    """Return the shares that can have a usage sensor (shares with an ID)."""
+    data = storage_coordinator.data
+    if not data:
+        return []
+    return [share for share in data.shares or [] if share.id is not None]
 
 
 # Sensor types that are either already represented elsewhere (DISK/NVME have their
@@ -3586,7 +3675,7 @@ class VirtualMachineStatusSensor(UnraidSensorEntity[UnraidSystemCoordinator]):
             coordinator=coordinator,
             server_uuid=server_uuid,
             server_name=server_name,
-            resource_id=f"vm_status_{self._vm_name}",
+            resource_id=VmEntityKind.STATUS.resource_id(self._vm_name),
             name=f"VM {vm.name} Status",
             server_info=server_info,
         )
@@ -3601,8 +3690,7 @@ class VirtualMachineStatusSensor(UnraidSensorEntity[UnraidSystemCoordinator]):
         if data is self._cache_data and self._cached_vm is not None:
             return self._cached_vm
 
-        vm_map = {v.name: v for v in data.vms}
-        self._cached_vm = vm_map.get(self._vm_name)
+        self._cached_vm = find_vm(data, self._vm_name)
         self._cache_data = data
 
         if self._cached_vm is not None:
@@ -3634,6 +3722,8 @@ class VirtualMachineStatusSensor(UnraidSensorEntity[UnraidSystemCoordinator]):
         }
         if vm.state:
             attrs["raw_state"] = vm.state
+        if vm.uuid:
+            attrs["uuid"] = vm.uuid
         return attrs
 
 
@@ -3682,7 +3772,6 @@ async def async_setup_entry(
             NotificationArchivedTotalSensor(
                 system_coordinator, server_uuid, server_name
             ),
-            ContainerUpdatesCountSensor(system_coordinator, server_uuid, server_name),
         ]
     )
 
@@ -3691,29 +3780,14 @@ async def async_setup_entry(
         _create_ups_sensors(system_coordinator, server_uuid, server_name, entry)
     )
 
-    # System temperature sensors (dynamic, per hardware sensor)
-    if (
-        system_coordinator.data
-        and system_coordinator.data.metrics.temperature is not None
-    ):
-        valid_temp_sensors = _get_valid_temperature_sensors(system_coordinator.data)
-        if valid_temp_sensors:
-            entities.append(
-                TemperatureAverageSensor(system_coordinator, server_uuid, server_name)
-            )
-            for sensor in valid_temp_sensors:
-                entities.append(
-                    SystemTemperatureSensor(
-                        system_coordinator, server_uuid, server_name, sensor
-                    )
-                )
-
     # Storage sensors
     entities.extend(
         [
             ArrayStateSensor(storage_coordinator, server_uuid, server_name),
             ArrayUsageSensor(storage_coordinator, server_uuid, server_name),
             ParityProgressSensor(storage_coordinator, server_uuid, server_name),
+            ArrayOperationSensor(storage_coordinator, server_uuid, server_name),
+            ArrayOperationProgressSensor(storage_coordinator, server_uuid, server_name),
             ParitySpeedSensor(storage_coordinator, server_uuid, server_name),
             ParityElapsedSensor(storage_coordinator, server_uuid, server_name),
             ParityEstimatedSensor(storage_coordinator, server_uuid, server_name),
@@ -3722,7 +3796,7 @@ async def async_setup_entry(
         ]
     )
 
-    # Disk, share, and flash sensors
+    # Disk and flash sensors
     entities.extend(_create_disk_sensors(storage_coordinator, server_uuid, server_name))
 
     # Infrastructure sensors (registration/license, plugins, network)
@@ -3737,35 +3811,89 @@ async def async_setup_entry(
         ]
     )
 
-    # Docker aggregate sensors (total CPU/memory across all containers)
-    ws_manager = runtime_data.websocket_manager
-    entities.extend(
-        [
-            DockerTotalCpuSensor(
-                system_coordinator, server_uuid, server_name, ws_manager
-            ),
-            DockerTotalMemoryPercentSensor(
-                system_coordinator, server_uuid, server_name, ws_manager
-            ),
-            DockerTotalMemoryBytesSensor(
-                system_coordinator, server_uuid, server_name, ws_manager
-            ),
-        ]
-    )
+    # Server-level Docker totals exist only while Docker monitoring is on.
+    if system_coordinator.docker_entities.enabled:
+        ws_manager = runtime_data.websocket_manager
+        entities.extend(
+            [
+                DockerTotalCpuSensor(
+                    system_coordinator, server_uuid, server_name, ws_manager
+                ),
+                DockerTotalMemoryPercentSensor(
+                    system_coordinator, server_uuid, server_name, ws_manager
+                ),
+                DockerTotalMemoryBytesSensor(
+                    system_coordinator, server_uuid, server_name, ws_manager
+                ),
+            ]
+        )
+    # The update count exists only while container updates are on as well.
+    if system_coordinator.docker_entities.updates_enabled:
+        entities.append(
+            ContainerUpdatesCountSensor(system_coordinator, server_uuid, server_name)
+        )
 
     _LOGGER.debug("Adding %d sensor entities", len(entities))
     async_add_entities(entities)
 
-    # Container stats sensors (WebSocket-powered). Containers created after
-    # setup get sensors on the next coordinator refresh — no reload needed.
+    # Share usage sensors. The Unraid API returns no shares while the array is
+    # stopped, so cleanup removes these entities. Track shares by ID so the
+    # entities return with the shares, without an integration reload.
+    entry.async_on_unload(
+        async_add_dynamic_resource_entities(
+            coordinator=storage_coordinator,
+            async_add_entities=async_add_entities,
+            get_resources=lambda: _get_shares(storage_coordinator),
+            get_key=lambda share: share.id,
+            create_entities=lambda share: [
+                ShareUsageSensor(storage_coordinator, server_uuid, server_name, share)
+            ],
+        )
+    )
+
+    # Supported servers may supply hardware readings after the initial poll.
+    # Keep each sensor and the average's identity stable across absent readings.
     entry.async_on_unload(
         async_add_dynamic_resource_entities(
             coordinator=system_coordinator,
             async_add_entities=async_add_entities,
             get_resources=lambda: (
-                system_coordinator.data.containers if system_coordinator.data else []
+                _get_valid_temperature_sensors(system_coordinator.data)
+                if system_coordinator.data
+                else []
             ),
-            get_key=lambda container: container.name.lstrip("/"),
+            get_key=lambda sensor: sensor.id,
+            create_entities=lambda sensor: [
+                SystemTemperatureSensor(
+                    system_coordinator, server_uuid, server_name, sensor
+                )
+            ],
+        )
+    )
+    entry.async_on_unload(
+        async_add_dynamic_resource_entities(
+            coordinator=system_coordinator,
+            async_add_entities=async_add_entities,
+            get_resources=lambda: (
+                [TEMPERATURE_AVERAGE_RESOURCE_ID]
+                if system_coordinator.data
+                and _get_valid_temperature_sensors(system_coordinator.data)
+                else []
+            ),
+            get_key=lambda key: key,
+            create_entities=lambda _: [
+                TemperatureAverageSensor(system_coordinator, server_uuid, server_name)
+            ],
+        )
+    )
+
+    # Container stats sensors (WebSocket-powered). Containers created after
+    # setup get sensors on the next coordinator refresh — no reload needed.
+    entry.async_on_unload(
+        system_coordinator.docker_entities.async_register_platform(
+            coordinator=system_coordinator,
+            platform="sensor",
+            async_add_entities=async_add_entities,
             create_entities=lambda container: [
                 ContainerCpuSensor(
                     system_coordinator,
@@ -3814,13 +3942,10 @@ async def async_setup_entry(
     # Virtual machine status sensors. VMs created after setup get sensors on
     # the next coordinator refresh — no reload needed.
     entry.async_on_unload(
-        async_add_dynamic_resource_entities(
+        system_coordinator.vm_entities.async_register_platform(
             coordinator=system_coordinator,
+            platform="sensor",
             async_add_entities=async_add_entities,
-            get_resources=lambda: (
-                system_coordinator.data.vms if system_coordinator.data else []
-            ),
-            get_key=lambda vm: vm.name,
             create_entities=lambda vm: [
                 VirtualMachineStatusSensor(
                     system_coordinator,

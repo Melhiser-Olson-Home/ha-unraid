@@ -1,45 +1,44 @@
 # Home Assistant Integration for Unraid®
 
-[![HACS Integration][hacsbadge]][hacs]
+<!-- ha-marketplace:exclude-start -->
+<!-- BADGES:START -->
+[![Marketplace and HACS](https://img.shields.io/badge/Marketplace%20%7C%20HACS-Default-orange.svg)](https://www.hacs.xyz/docs/marketplace/)
 [![GitHub Last Commit](https://img.shields.io/github/last-commit/Melhiser-Olson-Home/ha-unraid)](https://github.com/Melhiser-Olson-Home/ha-unraid/commits/main)
-[![GitHub Release](https://img.shields.io/github/v/release/Melhiser-Olson-Home/ha-unraid?sort=semver)](https://github.com/Melhiser-Olson-Home/ha-unraid/releases)
-[![GitHub Issues](https://img.shields.io/github/issues/Melhiser-Olson-Home/ha-unraid)](https://github.com/Melhiser-Olson-Home/ha-unraid/issues)
-[![GitHub Sponsors](https://img.shields.io/github/sponsors/ruaan-deysel)](https://github.com/sponsors/ruaan-deysel)
-[![Community Forum](https://img.shields.io/badge/Community-Forum-blue)](https://community.home-assistant.io/t/unraid-integration)
+[![GitHub Release](https://img.shields.io/github/v/release/Melhiser-Olson-Home/ha-unraid)](https://github.com/Melhiser-Olson-Home/ha-unraid/releases)
 [![License](https://img.shields.io/github/license/tinkerologie/ha-unraid)](./LICENSE)
-[![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/tinkerologie/ha-unraid)
+<!-- BADGES:END -->
+<!-- ha-marketplace:exclude-end -->
 
-[hacsbadge]: https://img.shields.io/badge/HACS-Custom-orange.svg
-[hacs]: https://github.com/hacs/integration
+This Home Assistant integration monitors and controls Unraid servers through the official GraphQL API.
 
-A Home Assistant custom integration for monitoring and controlling Unraid servers via the official GraphQL API.
+> **Fork notice**: This is the Melhiser-Olson-Home fork of [tinkerologie/ha-unraid](https://github.com/tinkerologie/ha-unraid). It adds automatic recovery from frozen container statistics, Docker status text on container switches, and unpausing when you turn on a paused container. See the [CHANGELOG](./CHANGELOG.md). It uses the same `unraid` domain, so it replaces the upstream integration.
 
-> **Fork notice**: This is the Melhiser-Olson-Home fork of [ruaan-deysel/ha-unraid](https://github.com/ruaan-deysel/ha-unraid). It adds container pause/unpause buttons and Docker status text, and fixes the Docker total memory sensors and frozen container stats — see the [CHANGELOG](./CHANGELOG.md). It uses the same `unraid` domain, so it replaces the upstream integration rather than running alongside it.
-
-> **Note**: This integration requires the **Unraid GraphQL API v4.31.1 or later**. The API can be updated independently of the Unraid OS version by installing the **Unraid Connect** plugin from the Unraid Community Applications store.
+> **Note**: This integration requires the **Unraid GraphQL API v4.31.1 or later**. Install **Unraid Connect** from the Unraid Community Applications store to update the API. You can update the API independently of Unraid OS.
 >
-> **Important**: If you encounter issues, ensure you have the **latest version** of the Unraid GraphQL API installed via the Unraid Connect plugin. Many reported issues are resolved simply by updating to the latest API version.
+> **Important**: If you have a problem, check the Unraid GraphQL API version. Use the Unraid Connect plugin to install the **latest version**. The latest version corrects many known problems.
 >
-> ⚠️ **Migration Notice**: Release **2025.06.11** is the **last stable SSH-based** version of this integration. Starting with **2025.12.0**, this integration has been completely rebuilt to use Unraid's official GraphQL API. **There is no direct migration or upgrade path** from SSH to GraphQL - you will need to remove the old integration and set up fresh with a new API key. Users who prefer the SSH-based integration can continue using [release 2025.06.11](https://github.com/tinkerologie/ha-unraid/releases/tag/v2025.06.11).
 
+<!-- ha-marketplace:exclude-start -->
 ## Installation
 
-### HACS (Recommended)
+### Marketplace (Recommended)
 
-[![Open your Home Assistant instance and open a repository inside the Home Assistant Community Store.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=Melhiser-Olson-Home&repository=ha-unraid&category=integration)
+[![Open the Unraid repository in HACS.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=Melhiser-Olson-Home&repository=ha-unraid&category=integration)
 
-1. Click the button above or add `https://github.com/Melhiser-Olson-Home/ha-unraid` as a custom repository (category **Integration**) in HACS
-2. Search for **Unraid** and click **Download**
-3. Restart Home Assistant
+1. Select the button above. You can also add `https://github.com/Melhiser-Olson-Home/ha-unraid` as a custom repository (category **Integration**) in HACS.
+2. Search for **Unraid**.
+3. Select **Download**.
+4. Restart Home Assistant.
+<!-- ha-marketplace:exclude-end -->
 
 ## Features
 
 ### System Monitoring
 
-- **CPU Usage**: Real-time CPU utilization percentage
+- **CPU Usage**: Current CPU usage as a percentage
 - **CPU Temperature**: Package temperature monitoring
 - **CPU Power**: Power consumption (when available)
-- **Memory Usage**: Used memory and percentage utilization
+- **Memory Usage**: Memory in use and percentage of total
 - **System Uptime**: Human-readable uptime display
 
 ### Storage Management
@@ -49,7 +48,7 @@ A Home Assistant custom integration for monitoring and controlling Unraid server
 - **Parity Status**: Parity check status, progress, and validation
 - **Disk Health**: Per-disk health monitoring (binary sensors)
 - **Disk Usage**: Individual disk capacity and usage for data and cache disks
-- **Share Usage**: Per-share storage utilization
+- **Share Usage**: Storage in use for each share
 - **Flash Device**: Boot device usage monitoring
 
 ### Docker Container Control
@@ -57,6 +56,8 @@ A Home Assistant custom integration for monitoring and controlling Unraid server
 - **Container Switches**: Start/stop Docker containers
 - **State Sync**: Real-time container state updates
 - **Attributes**: Container image, status, and port information
+
+Docker update entities show the cached image details, installed tag, and update status in the release notes panel. The panel also shows available links to the project, registry, and support. Release-specific notes and target versions require [additional API data](https://github.com/tinkerologie/unraid-api/issues/132).
 
 ### Virtual Machine Control
 
@@ -79,15 +80,39 @@ A Home Assistant custom integration for monitoring and controlling Unraid server
 ## Requirements
 
 - **Home Assistant**: 2026.9.0 or later
-- **Unraid Server**: With **GraphQL API v4.31.1 or later** (install the [Unraid Connect](https://unraid.net/connect) plugin to stay up to date)
+- **Unraid Server**: **GraphQL API v4.31.1 or later**. Use the [Unraid Connect](https://unraid.net/connect) plugin to update the API.
 - **Unraid API Key**: Generated in Unraid settings
 
+<!-- ha-marketplace:exclude-start -->
 ### Manual Installation
 
-1. Download this repository as ZIP
-2. Extract the `custom_components/unraid` folder
-3. Copy it to your Home Assistant `config/custom_components/` directory
+1. Download `unraid.zip` from the [latest release](https://github.com/Melhiser-Olson-Home/ha-unraid/releases/latest)
+2. Create `config/custom_components/unraid/` in your Home Assistant configuration directory
+3. Extract `unraid.zip` into that folder. The integration's files (`manifest.json`, `__init__.py`, ...) are at the root of the zip, so they land directly in `custom_components/unraid/`
 4. Restart Home Assistant
+
+HACS and the Home Assistant Marketplace install the same `unraid.zip`.
+"Downloaded N times" shows the download count for this file in the latest release.
+Release 2026.10.5 and earlier do not include `unraid.zip`. A download in HACS or
+the Marketplace can fail if you select one of these releases.
+
+#### Verify the download
+
+Each release ships `unraid.zip`, a `SHA256SUMS` file and a signed build
+provenance attestation. In the folder holding both files:
+
+```sh
+# The checksum matches the release
+sha256sum -c SHA256SUMS
+
+# The zip was built by this repository's release workflow
+gh attestation verify unraid.zip --repo Melhiser-Olson-Home/ha-unraid \
+  --signer-workflow Melhiser-Olson-Home/ha-unraid/.github/workflows/release.yml
+
+# Immutable releases only: the asset belongs to the published release
+gh release verify-asset <tag> unraid.zip --repo Melhiser-Olson-Home/ha-unraid
+```
+<!-- ha-marketplace:exclude-end -->
 
 ## Configuration
 
@@ -111,15 +136,38 @@ The integration will validate the connection and create entities for all discove
 
 ### Step 3: Configure Options (Optional)
 
-After setup, you can adjust UPS settings (only shown if UPS is detected):
+You can change integration options at any time after setup. Saving changes reloads the integration automatically.
 
-1. Go to **Settings** → **Devices & Services**
-2. Find the Unraid entry and click **Configure**
-3. Adjust:
-   - **UPS capacity (VA)**: Your UPS VA rating for reference
-   - **UPS nominal power (W)**: Required for UPS Power sensor in Energy Dashboard
+1. Go to **Settings** → **Devices & Services**.
+2. Find the Unraid entry and select **Configure**.
+3. Adjust these options:
+   - **Enable Docker container monitoring**: Enabled by default. When disabled, the integration does not query containers or container update statuses, or subscribe to container statistics. Home Assistant does not create Docker entities, and it removes existing ones for that server. This includes the per-container entities, the Docker total sensors, the **Container updates available** sensor, and the **Check container updates** and **Update all containers** buttons. The server **CPU usage** sensor does not use Docker data, so it remains.
+   - **Enable container update sensors**: Enabled by default. Applies only when Docker container monitoring is enabled. When disabled, the integration does not request container update statuses from the Unraid server. Home Assistant removes the per-container update entities and update binary sensors. It also removes the **Container updates available** sensor and the **Check container updates** and **Update all containers** buttons. Container switches and Docker totals remain.
+   - **Enable virtual machine monitoring**: Enabled by default. When disabled, the integration does not query virtual machines. Home Assistant does not create per-VM switches, buttons, or status sensors. It also removes existing per-VM entities for that server.
+   - **Enable UPS monitoring**: Enabled by default. When disabled, the integration does not query UPS devices or subscribe to UPS updates. Home Assistant does not create UPS entities, and it removes existing UPS entities for that server. Use this when another integration, such as NUT, supplies the UPS data.
+   - **Enable network monitoring**: Enabled by default. When disabled, the integration does not query per-interface network metrics or interface details. Home Assistant does not create per-interface network sensors or link binary sensors, and it removes existing ones for that server. These sensors show receive and transmit rates, link speed, and IP address. Server-level network information, such as access URLs, remains. Disabling this option can lower load on the Unraid server, especially on servers with many Docker network interfaces. The Network Interfaces card then shows no interfaces.
+   - **Enable system temperature monitoring**: Enabled by default. When disabled, the integration does not query board and chassis temperature sensors. Home Assistant does not create system temperature sensors or the average temperature sensor, and it removes existing ones for that server. The CPU temperature sensor and disk temperature sensors remain. Disabling this option lowers load on the Unraid server. It has no effect on API versions earlier than 4.37.6, which never report these sensors.
+   - **UPS capacity (VA)**: Optional. Your UPS VA rating for reference. Shown when UPS monitoring is enabled and the server reports a UPS.
+   - **UPS nominal power (W)**: Required for the UPS Power sensor in the Energy Dashboard. Shown when UPS monitoring is enabled and the server reports a UPS.
 
-> **Note**: Polling intervals are fixed per Home Assistant Core guidelines:
+> **Important**: Six options turn off one monitoring category each: Docker, container updates, VMs, UPS, network, and system temperatures.
+>
+> When you turn off one of these options, the integration stops its requests for that category. Home Assistant also removes the entities of that category.
+>
+> These options change nothing on your Unraid server. Your containers and VMs keep running, and UPS and network settings stay the same.
+>
+> Removing records discards entity customisations and can break dashboards or automations. When you enable an option again, Home Assistant recreates entities with default settings.
+>
+> If stale Docker, container update, VM, UPS, network, or system temperature entities remain after an identity migration conflict, delete them manually:
+>
+> 1. Go to **Settings** → **Devices & services** → **Unraid** → **Entities**.
+> 2. Filter the list by each word or name that the log warning gives.
+>    The warning gives words such as "container", "Docker", "update" or "UPS", or a VM, interface or sensor name.
+> 3. Delete each stale entity.
+>
+> Do not delete the shared server device.
+
+> **Note**: The integration uses fixed polling intervals, as specified by the Home Assistant Core guidelines.
 >
 > - System data (CPU, RAM, Docker, VMs): **30 seconds**
 > - Storage data (array, disks, SMART): **5 minutes**
@@ -132,7 +180,7 @@ After setup, you can adjust UPS settings (only shown if UPS is detected):
 
 | Entity          | Description         | Device Class |
 | --------------- | ------------------- | ------------ |
-| CPU Usage       | CPU utilization %   | -            |
+| CPU Usage       | CPU usage %   | -            |
 | CPU Temperature | Package temp °C     | temperature  |
 | CPU Power       | Power consumption W | power        |
 | Memory Usage    | RAM used %          | -            |
@@ -148,6 +196,34 @@ After setup, you can adjust UPS settings (only shown if UPS is detected):
 | UPS Runtime     | Estimated runtime   | -            |
 | UPS Power       | Power consumption W | power        |
 | Notifications   | Unread count        | -            |
+
+### Summary sensors
+
+Home Assistant enables these host and Docker summary sensors by default.
+
+| Requested metric | Entity name | Translation key |
+| --- | --- | --- |
+| Docker total CPU usage | Docker Total CPU | `docker_total_cpu` |
+| System used memory | RAM Used | `ram_used` |
+| System memory usage | RAM Usage | `ram_usage` |
+| Docker used memory | Docker Total Memory Used | `docker_total_memory_bytes` |
+| Docker memory usage | Docker Total Memory % | `docker_total_memory_percent` |
+
+RAM Used is the host's total memory minus its available memory. RAM Usage uses the percentage from the API. Use the Home Assistant entity unit setting to display byte sensors in MB or MiB.
+
+Docker Total Memory Used adds the memory in use by each running container. The containers can have different memory limits. If any running container gives no reading or an invalid reading, the total stays unknown. A zero reading counts as zero.
+
+Docker Total CPU adds CPU readings from running containers. It divides this sum by the host's logical CPU count. For example, a Docker reading of 225.5% on a host with 12 logical CPUs gives 18.79%. Docker Total Memory % divides Docker Total Memory Used by the total host RAM.
+
+The integration limits both percentages to 0–100% when measurements are temporarily inconsistent. The integration needs the host total and all necessary readings to give a percentage. Each container sensor still uses Docker's per-core CPU percentage or per-limit memory percentage. If an automation uses the old summary scale, check its thresholds.
+
+In Unraid, the Docker vdisk or folder bar shows storage use. The Docker segment of the RAM chart shows memory use.
+
+Docker totals require the container statistics subscription. If the stream stops, the sensors can keep their last values. After a Home Assistant restart, they can show `Unknown`. The container inventory remains available.
+
+[Unraid API #2120](https://github.com/unraid/api/issues/2120) describes a collector fault in Unraid API 4.37.7. In a live test, a restart of the Unraid API service restored the stream.
+
+The integration cannot calculate ZFS ARC memory use from free, buffer, and cache measurements. This feature requires changes to the [Unraid API](https://github.com/unraid/api/issues/2119) and the [Python client](https://github.com/tinkerologie/unraid-api/issues/131).
 
 ### Binary Sensors
 
@@ -166,6 +242,10 @@ After setup, you can adjust UPS settings (only shown if UPS is detected):
 | Docker Containers | Start/stop containers |
 | Virtual Machines  | Start/stop VMs        |
 
+A Docker switch stays **on** while its container is paused. If you set the switch to **off**, the integration resumes the container and then stops it.
+
+Home Assistant disables the Pause and Unpause configuration entities by default. Enable them under **Settings > Devices & services > Unraid > Entities** to show the Pause and Resume controls. The Docker card asks for confirmation for Pause and Stop. Resume requires no confirmation. The card disables Restart while a container is paused.
+
 ### Buttons
 
 | Entity                  | Description               |
@@ -173,6 +253,7 @@ After setup, you can adjust UPS settings (only shown if UPS is detected):
 | Array Start/Stop        | Control array state       |
 | Parity Check Start/Stop | Control parity operations |
 | Disk Spin Up/Down       | Control disk spin state   |
+| Docker Pause/Unpause    | Pause or resume containers (disabled by default) |
 
 ## UPS Power Sensor for Energy Dashboard
 
@@ -180,7 +261,7 @@ To track UPS power consumption in Home Assistant's Energy Dashboard:
 
 1. Go to **Settings** → **Devices & Services**
 2. Find Unraid and click **Configure**
-3. Set **UPS capacity (VA)** to your UPS rating (e.g., 1000 for a 1000VA UPS)
+3. Set **UPS capacity (VA)** to your UPS rating (for example, 1000 for a 1000VA UPS)
 4. The UPS Power sensor will show calculated wattage based on load percentage
 
 **Formula**: `Power (W) = Load% × Capacity (VA) × 0.6 (power factor)`
@@ -196,30 +277,93 @@ The integration only creates entities for available services:
 
 Entities are automatically created when services become available.
 
+The integration stops these requests while the related option is off:
+
+- **Enable Docker container monitoring** → All Docker requests stop
+- **Enable container update sensors** → Container update-status requests stop
+- **Enable virtual machine monitoring** → VM queries stop
+- **Enable UPS monitoring** → UPS queries stop
+- **Enable network monitoring** → Per-interface network queries stop
+- **Enable system temperature monitoring** → System temperature requests stop
+
 ## Custom Dashboard Cards
 
 The integration includes a suite of 8 modern custom Lovelace cards bundled directly with zero extra setup needed:
 
 | Card | Tag | Description |
 | :--- | :--- | :--- |
-| **Server Overview** | `custom:unraid-server-card` | System uptime, OS version, registration badge, CPU/RAM utilization progress rings, motherboard temperatures, primary network info, live traffic, and boot device. |
-| **Storage & Disks** | `custom:unraid-storage-card` | Storage matrix showing array status, parity sync status and history, capacity progress rings, and individual disk health (temperatures, spin states, and read/write I/O). |
+| **Server Overview** | `custom:unraid-server-card` | Uptime, OS version, registration, CPU and RAM use, primary network, live traffic, and boot device. Motherboard temperatures require Unraid API 4.37.6+. |
+| **Storage & Disks** | `custom:unraid-storage-card` | Array status, parity sync status and history, and capacity rings. Disk rows show health, temperature, rotation state, and read and write I/O. |
 | **User Shares** | `custom:unraid-shares-card` | User shares with disk usage progress bars, used/free/total capacity, and share protection states (`Protected` vs. `Unprotected`). |
-| **Network Interfaces** | `custom:unraid-network-card` | Physical NICs, bonds, and bridges with real-time throughput metrics (rates and totals), link speed badges, active link state chips, MTU, MAC addresses, and clickable WebGUI links. |
-| **Docker Containers** | `custom:unraid-docker-card` | Container manager displaying active containers, status badges, CPU/memory footprints, autostart toggles, and start/stop/restart controls. |
+| **Network Interfaces** | `custom:unraid-network-card` | Physical NICs, bonds, and bridges. The card shows current rates, totals, link speed and state, MTU, MAC addresses, and links to the WebGUI. |
+| **Docker Containers** | `custom:unraid-docker-card` | Container manager displaying active containers, status badges, CPU/memory footprints, autostart toggles, and start/stop/restart/pause/resume controls. |
 | **Power & UPS** | `custom:unraid-ups-card` | Power & UPS monitor with battery charge rings, electrical load, AC voltages, estimated runtime, and adaptive status coloring. |
-| **Virtual Machines** | `custom:unraid-vm-card` | Virtual machine manager with state pills, memory allocation, CPU assignments, and lifecycle controls. |
+| **Virtual Machines** | `custom:unraid-vm-card` | Virtual machine status, running/stopped filters, custom labels, and lifecycle controls. |
 | **Control Center** | `custom:unraid-dashboard-card` | All-in-one unified dashboard with instant tab switching across all Unraid subsystems. |
+
+The integration keeps known hardware temperature entities if readings stop. These entities show an unknown value until readings return. Hardware temperature entities require Unraid API 4.37.6 or later and supported sensors. Older or unknown API versions omit temperature queries to preserve disk standby. On supported servers, entities appear automatically when valid readings become available, including after setup. Reload the integration after upgrading the server API so capability detection runs again.
+
+When **Enable system temperature monitoring** is off, the integration does not query hardware temperatures and removes these entities. CPU and disk temperatures remain.
+
+Server memory subtitles use the native RAM-used sensor, matching the percentage gauge without counting cached memory as used. Storage capacities use the current entity attributes and keep unknown readings distinct from zero. Disk rows combine metrics by device identity when unambiguous, including entity IDs with Home Assistant collision suffixes. Network discovery excludes explicitly foreign registry ownership, and traffic labels respect Home Assistant display units and locale.
+
+### Docker and VM labels and filters
+
+Docker and VM cards display actual workload names. Use `title` to customize the card header and optional label maps to shorten individual names. Map keys are the exact, case-sensitive Unraid workload names (without a leading `/` for Docker containers). For older entities without `container_name` or `vm_name`, use the entity slug as the map key. For example, use `ha` for `switch.cube_virtual_machine_ha`.
+
+```yaml
+type: custom:unraid-docker-card
+title: Applications
+container_labels:
+  plex: Media
+default_filter: running
+```
+
+```yaml
+type: custom:unraid-vm-card
+title: Guests
+vm_labels:
+  Home Assistant: HA
+default_filter: running
+```
+
+`default_filter` supports `all` (the default), `running`, and `stopped`. Docker cards also support `paused` and `updates`. Use **Default Filter** in the visual editor to set the initial tab. Select a tab to change the current view.
+
+Set label maps in YAML. The editor preserves these maps. Tooltips show the full workload names. Cards use the friendly name if an older entity has no workload name attribute.
+
+### Card appearance and accessibility
+
+All eight cards use the colors, type, spacing, and corner radii of the selected Home Assistant theme. This includes light, dark, and custom themes. Controls show keyboard focus and have 40px text or 48px icon touch targets. Cards show status in text and color. Cards use the reduced motion preference.
+
+Cards show a placeholder for unknown readings. The Running and Stopped filters exclude workloads with an unknown state. Cards disable power controls for those workloads.
+
+Use the arrow keys to move focus between dashboard tabs. The direction follows the display language. Press Home or End to move to the first or last tab. Press Enter or Space to open the selected section.
+
+Use the keyboard or pointer to open the Home Assistant more-info dialog. Select a workload name, share row, network interface, or gauge. Tooltips show full names. Section heights adjust to show long lists. Narrow layouts wrap controls and support right-to-left languages.
+
+| Editor option | Cards | Default |
+| --- | --- | --- |
+| `server`, `title` | All | Automatic server, default title |
+| `show_system_info` | Server, unified dashboard | `true` |
+| `view_mode` | Docker, unified dashboard | `grid` |
+| `default_filter` | Docker, VM, unified dashboard | `all`, `running`, `stopped`. `paused` and `updates` apply to Docker only |
+| `container_labels`, `vm_labels` | Corresponding card, unified dashboard | YAML only. The editor keeps these labels. |
+
+The visual editor uses Home Assistant form controls. The device picker lists only Unraid servers. Other controls include a text field, drop-down lists, and a switch. The editor shows defaults without writing them to YAML. Clear a field to use its default value.
+
+The code editor opens if `server` contains a server name or an option has an unsupported value. This preserves the existing YAML.
+
+The frontend uses **TypeScript 7.0.2**, pinned in both its package manifest and lockfile. CI installs with `npm ci` and runs `tsc --noEmit`, unit tests, the bundle build and Chromium regression tests. The cards follow the Home Assistant [custom-card guidance](https://contributors.home-assistant.io/frontend/custom-ui/card/) and [accessibility guidance](https://contributors.home-assistant.io/design/foundations/accessibility/). The cards include fallbacks for Home Assistant 2026.9.
 
 ### Interactive More-Info Dialogs
 
-Clicking on CPU, RAM, or Storage rings, as well as uptime, network, and battery metrics, automatically opens Home Assistant's native **More-Info dialog** with historical usage graphs, attributes, and settings.
+Select a CPU, RAM, or storage ring to open the Home Assistant **More-Info dialog**. You can also select an uptime, network, or battery reading. The dialog shows history graphs, attributes, and settings.
 
 ### Dashboard Layout & Native View Tabs (2026+ Best Practice)
 
-For the best experience across mobile and desktop, configure your Unraid dashboard using Home Assistant's **Sections view** combined with the unified `custom:unraid-dashboard-card` or dedicated view tabs/subviews.
+Use Home Assistant **Sections view** to configure a dashboard for mobile and desktop. Add the `custom:unraid-dashboard-card` or use separate view tabs and subviews.
 
-> **Entity ID Placeholders**: Replace `<your_server>` with your server name (e.g., `cube`, `tower`) and `<model>` with your UPS model (e.g., `pr1000elcdrt1u`). You can check your exact entity IDs under **Settings → Devices & Services → Unraid**.
+> **Entity ID Placeholders**: Replace `<your_server>` with your server name (for example, `cube`, `tower`) and `<model>` with your UPS model (for example, `pr1000elcdrt1u`). You can check your exact entity IDs under **Settings → Devices & Services → Unraid**.
 
 ```yaml
 views:
@@ -314,30 +458,44 @@ views:
 
 ### Connection Issues
 
-- **Verify API Key**: Ensure the key is valid and has appropriate permissions
+- **Verify API Key**: Make sure the key is valid and has appropriate permissions
 - **Network Access**: Confirm Home Assistant can reach the Unraid server
-- **Firewall**: Ensure HTTPS port (443) is accessible
+- **Firewall**: Make sure HTTPS port (443) is accessible
 - **Unraid API Version**: Requires GraphQL API v4.31.1+ (install the Unraid Connect plugin to update)
 
 ### Missing Entities
 
-- Check if the service is running (Docker, VMs, UPS)
+- Check the service status (Docker, VMs, UPS).
 - Verify devices exist on the Unraid server
 - Check Home Assistant logs for errors
 
 ### Entities Not Updating
 
-- System sensors update every 30 seconds, storage sensors every 5 minutes
+- System sensors update at 30-second intervals. Storage sensors update at 5-minute intervals.
 - Use `homeassistant.update_entity` service to force immediate refresh
 - Check Unraid server responsiveness
 - View integration diagnostics for coordinator status
+
+### Array Operation Progress
+
+The **Array operation** sensor shows the type of work on the array, such as a data rebuild or parity sync.
+The **Array operation progress** sensor shows the percentage from Unraid during active work.
+Home Assistant refreshes these sensors every five minutes.
+To refresh them manually, call `homeassistant.update_entity` for **Array operation**.
+
+### Docker Update Status Is Unknown
+
+If Unraid cannot determine if a container update is available, the Docker update entity shows `unknown`.
+This can occur with Docker Compose containers.
+If the **Check container updates** button is available, press it to ask Unraid to check again.
+When the update status is unknown, use the Docker tab in Unraid to check for and install updates.
 
 ### Reauthentication
 
 If your API key becomes invalid:
 
-1. A repair notification will appear in Home Assistant
-2. Click the notification and follow the steps to enter a new API key
+1. Home Assistant shows a repair notice when it needs a new Unraid API key.
+2. Select the notice and enter a new API key
 3. Alternatively, go to **Settings** → **Devices & Services**, find Unraid, and use the "Reconfigure" option
 
 ## Removal
@@ -349,19 +507,19 @@ To remove the integration:
 3. Click the three-dot menu (⋮) and select **Delete**
 4. Confirm removal
 
-If you installed via HACS, you can also uninstall from HACS after removing the integration.
+If you installed the integration with HACS, uninstall it from HACS after you remove the integration.
 
 ## Known Limitations
 
-- **GraphQL API Required**: This integration requires the Unraid GraphQL API v4.31.1 or later. The API can be updated independently of the Unraid OS version — install the Unraid Connect plugin to keep it updated
+- **GraphQL API Required**: This integration requires the Unraid GraphQL API v4.31.1 or later. Use the Unraid Connect plugin to update the API independently of Unraid OS.
 - **No Network Discovery**: Unraid servers must be manually configured (no SSDP/mDNS discovery)
-- **Disk SMART Data**: SMART queries can be slow on large arrays; storage polling is less frequent to compensate
+- **Disk SMART Data**: SMART queries can be slow on large arrays. The integration polls storage less frequently.
 - **Container/VM Actions**: Start/stop operations may take up to 60 seconds to complete
 - **SSL Certificates**: Self-signed certificates require enabling "Allow insecure connections" (or configuring custom CA)
 
 ## Custom Polling Intervals
 
-Polling intervals are fixed per Home Assistant Core integration guidelines. If you need more frequent updates for specific sensors (e.g., disk temperatures for fan control), use the `homeassistant.update_entity` service with a time-pattern automation:
+The integration uses fixed polling intervals, as specified by the Home Assistant Core integration guidelines. For more frequent sensor updates, call `homeassistant.update_entity` from a time-pattern automation. For example, use this procedure to update a disk temperature sensor for fan control.
 
 ```yaml
 automation:
@@ -428,6 +586,7 @@ automation:
           entity_id: switch.unraid_tower_plex
 ```
 
+<!-- ha-marketplace:exclude-start -->
 ## Development
 
 ### Prerequisites
@@ -477,6 +636,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for detailed guidelines.
 ## License
 
 Licensed under the Apache License 2.0 - see [LICENSE](LICENSE) for details.
+<!-- ha-marketplace:exclude-end -->
 
 ## Disclaimer
 

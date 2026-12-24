@@ -88,6 +88,21 @@
       "array_usage": {
         "default": "mdi:database"
       },
+      "array_operation": {
+        "default": "mdi:harddisk",
+        "state": {
+          "idle": "mdi:harddisk",
+          "parity_check": "mdi:shield-check-outline",
+          "read_check": "mdi:magnify-scan",
+          "parity_sync": "mdi:sync",
+          "data_rebuild": "mdi:harddisk-plus",
+          "disk_clear": "mdi:eraser",
+          "other": "mdi:progress-wrench"
+        }
+      },
+      "array_operation_progress": {
+        "default": "mdi:progress-clock"
+      },
       "parity_progress": {
         "default": "mdi:progress-check"
       },
@@ -213,6 +228,9 @@
       "disk_health": {
         "default": "mdi:harddisk"
       },
+      "disk_spin_status": {
+        "default": "mdi:harddisk"
+      },
       "parity_status": {
         "default": "mdi:shield-check"
       },
@@ -304,12 +322,6 @@
       "docker_container_restart": {
         "default": "mdi:restart"
       },
-      "docker_container_pause": {
-        "default": "mdi:pause"
-      },
-      "docker_container_unpause": {
-        "default": "mdi:play-pause"
-      },
       "vm_force_stop": {
         "default": "mdi:stop"
       },
@@ -342,6 +354,12 @@
       },
       "recalculate_notifications": {
         "default": "mdi:bell-badge-outline"
+      },
+      "docker_container_pause": {
+        "default": "mdi:pause"
+      },
+      "docker_container_unpause": {
+        "default": "mdi:play"
       }
     },
     "update": {

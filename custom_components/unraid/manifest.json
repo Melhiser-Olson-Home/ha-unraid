@@ -1,16 +1,20 @@
 {
   "domain": "unraid",
-  "name": "Unraid",
+  "name": "UNRAID",
   "after_dependencies": ["http", "frontend", "lovelace"],
+  "categories": ["computers_network.nas_servers"],
   "codeowners": ["@wnmelhiser", "@ruaan-deysel"],
   "config_flow": true,
+  "connectivity": ["network"],
   "dependencies": [],
   "documentation": "https://github.com/Melhiser-Olson-Home/ha-unraid",
   "homekit": {},
+  "integration_type": "device",
   "iot_class": "local_polling",
   "issue_tracker": "https://github.com/Melhiser-Olson-Home/ha-unraid/issues",
-  "requirements": ["unraid-api>=1.13.1"],
+  "loggers": ["unraid_api"],
+  "requirements": ["unraid-api>=1.16.2"],
   "ssdp": [],
-  "version": "2026.10.3.1",
+  "version": "2026.12.5.1",
   "zeroconf": []
 }

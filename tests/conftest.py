@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import logging
+import re
 from collections.abc import Generator
 from datetime import datetime
 from pathlib import Path
@@ -10,8 +12,6 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from pytest_homeassistant_custom_component.syrupy import HomeAssistantSnapshotExtension
-from syrupy.assertion import SnapshotAssertion
 from unraid_api.models import (
     ArrayCapacity,
     ArrayDisk,
@@ -28,11 +28,14 @@ from unraid_api.models import (
     PluginInstallOperation,
     Registration,
     RemoteAccess,
+    SensorType,
     ServerInfo,
     Service,
     Share,
     SystemMetrics,
     TemperatureMetrics,
+    TemperatureReading,
+    TemperatureSensor,
     UnraidArray,
     UPSDevice,
     Vars,
@@ -45,21 +48,6 @@ from custom_components.unraid.coordinator import (
     UnraidStorageData,
     UnraidSystemData,
 )
-
-# Import pytest_homeassistant_custom_component's autouse fixtures
-pytest_plugins = "pytest_homeassistant_custom_component"
-
-
-# =============================================================================
-# Snapshot Testing Fixture
-# =============================================================================
-
-
-@pytest.fixture
-def snapshot(snapshot: SnapshotAssertion) -> SnapshotAssertion:
-    """Return snapshot assertion fixture with the Home Assistant extension."""
-    return snapshot.use_extension(HomeAssistantSnapshotExtension)
-
 
 # Fixtures directory path
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -105,6 +93,8 @@ def make_server_info(**kwargs: Any) -> ServerInfo:
 
 def make_system_data(
     cpu_percent: float | None = None,
+    cpu_threads: int | None = None,
+    cpu_cores: int | None = None,
     memory_used: int | None = None,
     memory_total: int | None = None,
     memory_percent: float | None = None,
@@ -145,6 +135,8 @@ def make_system_data(
             uuid="test-uuid",
             hostname="tower",
             manufacturer="Lime Technology",
+            cpu_threads=cpu_threads,
+            cpu_cores=cpu_cores,
         ),
         metrics=SystemMetrics(
             cpu_percent=cpu_percent,
@@ -239,16 +231,77 @@ def make_infra_data(
     )
 
 
-@pytest.fixture(autouse=True)
-def auto_enable_custom_integrations(enable_custom_integrations: None) -> None:
-    """
-    Enable custom integrations for all tests.
+# =============================================================================
+# Home Assistant deprecation reports
+# =============================================================================
 
-    This fixture uses the enable_custom_integrations fixture from
-    pytest-homeassistant-custom-component to allow Home Assistant
-    to load custom components from the custom_components directory.
+# Home Assistant logs deprecated use by an integration instead of raising
+# DeprecationWarning, so a passing test would hide it. In order: the frame
+# helper (report_usage); the deprecation helpers for constants, aliases and
+# functions (logged through the deprecated object's module logger); an entity
+# class that still defines a deprecated member (logged at class definition).
+# Keep these three patterns identical to DEPRECATION_REPORT_PATTERNS in
+# script/ha_next.py, which catches the import-time reports this guard can't see.
+DEPRECATION_REPORT_PATTERNS = (
+    re.compile(r"Detected that custom integration 'unraid' "),
+    re.compile(r"The deprecated .+ was \w+ from unraid\."),
+    re.compile(r"custom_components\.unraid(?:\.\w+)*::[\w.]+ provides the deprecated "),
+)
+
+
+def is_deprecation_report(message: str) -> bool:
+    """Return whether a log message reports deprecated use by this integration."""
+    return any(pattern.search(message) for pattern in DEPRECATION_REPORT_PATTERNS)
+
+
+class _DeprecationReportCollector(logging.Handler):
+    """Root-logger handler that keeps Home Assistant deprecation reports."""
+
+    def __init__(self) -> None:
+        super().__init__(logging.DEBUG)
+        self.reports: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        message = record.getMessage()
+        if is_deprecation_report(message):
+            self.reports.append(f"{record.name}: {message}")
+
+
+@pytest.fixture(autouse=True)
+def reset_cleanup_counters() -> Generator[None]:
+    """Clear the module-level cleanup counters so tests do not share them."""
+    from custom_components.unraid import cleanup
+
+    cleanup._missing_streaks.clear()
+    cleanup._missing_snapshots.clear()
+    yield
+    cleanup._missing_streaks.clear()
+    cleanup._missing_snapshots.clear()
+
+
+@pytest.fixture(autouse=True)
+def deprecation_report_guard() -> Generator[list[str]]:
     """
-    return
+    Fail the test when Home Assistant reports deprecated use by ``unraid``.
+
+    Autouse setup runs before ``hass`` and teardown runs after it.
+    The handler sits on the root logger from setup to teardown, so reports from
+    fixtures, the test and ``hass`` shutdown are all seen, and ``caplog.clear()``
+    cannot remove them. Fix the integration code; don't weaken this guard.
+    """
+    collector = _DeprecationReportCollector()
+    root = logging.getLogger()
+    root.addHandler(collector)
+    try:
+        yield collector.reports
+    finally:
+        root.removeHandler(collector)
+    if collector.reports:
+        pytest.fail(
+            "Home Assistant reported deprecated use by unraid:\n"
+            + "\n".join(collector.reports),
+            pytrace=False,
+        )
 
 
 @pytest.fixture
@@ -338,13 +391,33 @@ def create_mock_unraid_client(
         memory_total=17179869184,
         memory_used=8589934592,
         uptime=86400,
+        temperature=TemperatureMetrics(
+            sensors=[
+                TemperatureSensor(
+                    id="board",
+                    name="Motherboard",
+                    type=SensorType.MOTHERBOARD,
+                    current=TemperatureReading(value=35.0, unit="CELSIUS"),
+                ),
+                TemperatureSensor(
+                    id="chipset",
+                    name="Chipset",
+                    type=SensorType.CHIPSET,
+                    current=TemperatureReading(value=45.0, unit="CELSIUS"),
+                ),
+            ]
+        ),
     )
     client.get_system_metrics = AsyncMock(
         return_value=system_metrics or default_metrics
     )
     client.get_system_metrics_safe = AsyncMock(
-        return_value=system_metrics or default_metrics
+        return_value=(system_metrics or default_metrics).model_copy(
+            update={"temperature": None}
+        )
     )
+
+    client.typed_get_notifications = AsyncMock(return_value=[])
 
     # Notifications (returns NotificationOverview model)
     default_notifications = NotificationOverview(
@@ -356,12 +429,17 @@ def create_mock_unraid_client(
 
     # Docker containers (returns list of DockerContainer models)
     client.get_docker_containers = AsyncMock(return_value=containers or [])
+    client.typed_get_containers_safe = client.get_docker_containers
+    client.get_container_update_statuses = AsyncMock(return_value=[])
+    client.get_network_metrics = AsyncMock(return_value=[])
 
     # VMs (returns list of VmDomain models)
     client.get_vms = AsyncMock(return_value=vms or [])
+    client.typed_get_vms = client.get_vms
 
     # UPS devices (returns list of UPSDevice models)
     client.get_ups_info = AsyncMock(return_value=ups_devices or [])
+    client.typed_get_ups_devices = client.get_ups_info
 
     # Array data (returns UnraidArray model)
     default_array = UnraidArray(
@@ -376,9 +454,12 @@ def create_mock_unraid_client(
         boot=None,
     )
     client.get_array = AsyncMock(return_value=array or default_array)
+    client.typed_get_array = client.get_array
+    client.get_parity_history = AsyncMock(return_value=[])
 
     # Shares (returns list of Share models)
     client.get_shares = AsyncMock(return_value=shares or [])
+    client.typed_get_shares = client.get_shares
 
     # Infrastructure data (infra coordinator methods)
     # Services (returns list of Service models)

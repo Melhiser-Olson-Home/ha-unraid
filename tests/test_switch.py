@@ -14,6 +14,7 @@ from custom_components.unraid.coordinator import (
     UnraidStorageCoordinator,
     UnraidSystemCoordinator,
 )
+from custom_components.unraid.docker_entities import DockerEntityLifecycle
 from custom_components.unraid.switch import (
     ArraySwitch,
     DiskSpinSwitch,
@@ -24,6 +25,7 @@ from custom_components.unraid.switch import (
     _is_already_state_error,
     async_setup_entry,
 )
+from custom_components.unraid.vm_entities import VmEntityLifecycle
 from tests.conftest import make_storage_data, make_system_data
 
 # =============================================================================
@@ -167,12 +169,77 @@ def test_container_switch_attributes() -> None:
 
     attrs = switch.extra_state_attributes
     assert attrs["status"] == "RUNNING"
-    assert attrs["status_detail"] == "Up 5 days"
     assert attrs["image"] == "nginx:latest"
     assert attrs["image_id"] == "sha256:abc123"
+    assert attrs["status_detail"] == "Up 5 days"
     assert attrs["auto_start"] is True
     assert attrs["web_ui_url"] == "https://tower/apps/web"
     assert attrs["icon_url"] == "https://cdn/icons/web.png"
+    assert switch.entity_picture == "https://cdn/icons/web.png"
+
+
+@pytest.mark.parametrize(
+    ("icon_url", "expected"),
+    [
+        (
+            "https://cdn.example.com/icons/web.png",
+            "https://cdn.example.com/icons/web.png",
+        ),
+        ("http://192.168.1.10:8080/icon.png", "http://192.168.1.10:8080/icon.png"),
+        (
+            "  https://cdn.example.com/trimmed.png  ",
+            "https://cdn.example.com/trimmed.png",
+        ),
+        ("/boot/config/plugins/compose.manager/projects/app/icon.svg", None),
+        ("javascript:alert(1)", None),
+        ("data:image/svg+xml,<svg/>", None),
+        ("ftp://cdn.example.com/icon.png", None),
+        ("", None),
+        (None, None),
+    ],
+)
+def test_container_switch_entity_picture_validates_http_url(
+    icon_url: str | None, expected: str | None
+) -> None:
+    """Test DockerContainerSwitch.entity_picture allows only valid http(s) URLs."""
+    container = DockerContainer(
+        id="ct:1",
+        name="/web",
+        state="RUNNING",
+        iconUrl=icon_url,
+    )
+    coordinator = MagicMock(spec=UnraidSystemCoordinator)
+    coordinator.data = make_system_data(containers=[container])
+
+    switch = DockerContainerSwitch(
+        coordinator=coordinator,
+        server_uuid="test-uuid",
+        server_name="test-server",
+        container=container,
+    )
+
+    assert switch.entity_picture == expected
+
+
+def test_container_switch_entity_picture_no_data() -> None:
+    """Test entity_picture returns None when coordinator has no data."""
+    container = DockerContainer(
+        id="ct:1",
+        name="/web",
+        state="RUNNING",
+        iconUrl="https://cdn.example.com/icon.png",
+    )
+    coordinator = MagicMock(spec=UnraidSystemCoordinator)
+    coordinator.data = None
+
+    switch = DockerContainerSwitch(
+        coordinator=coordinator,
+        server_uuid="test-uuid",
+        server_name="test-server",
+        container=container,
+    )
+
+    assert switch.entity_picture is None
 
 
 def test_container_switch_attributes_v170_fields() -> None:
@@ -225,9 +292,8 @@ def test_container_switch_attributes_filters_none() -> None:
     )
 
     attrs = switch.extra_state_attributes
-    # Only status should be present (always set)
-    assert attrs == {"status": "RUNNING"}
-    assert "status_detail" not in attrs
+    # Status and the normalized workload name are always present.
+    assert attrs == {"status": "RUNNING", "container_name": "minimal"}
     assert "image" not in attrs
     assert "web_ui_url" not in attrs
     assert "icon_url" not in attrs
@@ -551,12 +617,14 @@ def test_vm_switch_is_off_when_shut_down() -> None:
     assert switch.is_on is False
 
 
-def test_vm_switch_attributes() -> None:
-    """Test VM switch extra attributes with state only (unraid-api 1.8.0+)."""
+@pytest.mark.parametrize("uuid", [None, "", "vm-uuid-123"])
+def test_vm_switch_attributes(uuid) -> None:
+    """Expose optional UUID metadata without changing name-based identities."""
     vm = VmDomain(
         id="vm:1",
         name="Ubuntu",
         state="RUNNING",
+        uuid=uuid,
     )
     coordinator = MagicMock(spec=UnraidSystemCoordinator)
     coordinator.data = make_system_data(vms=[vm])
@@ -570,9 +638,10 @@ def test_vm_switch_attributes() -> None:
 
     attrs = switch.extra_state_attributes
     assert attrs["state"] == "RUNNING"
-    # VmDomain in unraid-api 1.8.0+ only has id, name, state
-    # Optional attributes (memory, vcpu, autostart, primaryGpu) are exposed
-    # via getattr() if present in future API versions
+    assert attrs["vm_name"] == "Ubuntu"
+    assert attrs.get("uuid") == (uuid or None)
+    assert ("uuid" in attrs) is bool(uuid)
+    assert switch.unique_id == "test-uuid_vm_switch_Ubuntu"
     assert "memory" not in attrs
     assert "vcpu" not in attrs
 
@@ -596,8 +665,8 @@ def test_vm_switch_attributes_filters_none() -> None:
     )
 
     attrs = switch.extra_state_attributes
-    # Only state should be present (always set)
-    assert attrs == {"state": "RUNNING"}
+    # State and the workload name are always present.
+    assert attrs == {"state": "RUNNING", "vm_name": "Minimal"}
     assert "memory" not in attrs
     assert "vcpu" not in attrs
 
@@ -1607,6 +1676,7 @@ async def test_setup_creates_container_switches(hass) -> None:
     container = DockerContainer(id="ct:1", name="/web", state="RUNNING")
 
     system_coordinator = MagicMock()
+    system_coordinator.docker_entities = DockerEntityLifecycle()
     system_coordinator.data = make_system_data(containers=[container])
 
     storage_coordinator = MagicMock()
@@ -1647,6 +1717,7 @@ async def test_setup_creates_vm_switches(hass) -> None:
 
     system_coordinator = MagicMock()
     system_coordinator.data = make_system_data(vms=[vm])
+    system_coordinator.vm_entities = VmEntityLifecycle()
 
     storage_coordinator = MagicMock()
     storage_coordinator.data = make_storage_data(array_state="STARTED")
@@ -1992,3 +2063,119 @@ async def test_container_autostart_switch_error_handling() -> None:
         await switch.async_turn_on()
     assert exc_info.value.translation_key == "container_not_found"
     coordinator.async_update_container_autostart.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("state", "expected"),
+    [
+        ("PAUSED", True),
+        ("paused", True),
+        ("running", True),
+        ("EXITED", False),
+        (None, False),
+    ],
+)
+def test_paused_container_switch_represents_started_state(state, expected) -> None:
+    """A paused container stays on so existing Stop/toggle remains meaningful."""
+    container = DockerContainer(id="old", name="/web", state=state)
+    coordinator = MagicMock(spec=UnraidSystemCoordinator)
+    coordinator.data = make_system_data(containers=[container])
+    switch = DockerContainerSwitch(coordinator, "uuid", "tower", container)
+    assert switch.is_on is expected
+    assert switch.extra_state_attributes["status"] == state
+
+
+@pytest.mark.parametrize("turn_off", [True, False])
+async def test_container_dispatch_resolves_recreated_id_without_state_read(
+    turn_off,
+) -> None:
+    """Start and paused-stop actions use current IDs without a prior HA render."""
+    from unittest.mock import call
+
+    old = DockerContainer(id="old", name="/web", state="RUNNING")
+    coordinator = MagicMock(spec=UnraidSystemCoordinator)
+    coordinator.data = make_system_data(
+        containers=[
+            DockerContainer(
+                id="new", name="/web", state="PAUSED" if turn_off else "RUNNING"
+            )
+        ]
+    )
+    coordinator.async_start_container = AsyncMock()
+    coordinator.async_stop_container = AsyncMock()
+    coordinator.async_unpause_container = AsyncMock()
+    coordinator.async_request_docker_refresh = AsyncMock()
+    ordered = MagicMock()
+    ordered.attach_mock(coordinator.async_unpause_container, "unpause")
+    ordered.attach_mock(coordinator.async_stop_container, "stop")
+    ordered.attach_mock(coordinator.async_start_container, "start")
+    ordered.attach_mock(coordinator.async_request_docker_refresh, "refresh")
+    switch = DockerContainerSwitch(coordinator, "uuid", "tower", old)
+    if turn_off:
+        await switch.async_turn_off()
+        assert ordered.mock_calls == [
+            call.unpause("new"),
+            call.stop("new"),
+            call.refresh(),
+        ]
+    else:
+        await switch.async_turn_on()
+        assert ordered.mock_calls == [call.start("new"), call.refresh()]
+
+
+@pytest.mark.parametrize("already_running", [True, False])
+async def test_paused_stop_handles_unpause_failure(already_running) -> None:
+    """An already-running race still stops; other failures stop no workload."""
+    container = DockerContainer(id="ct:1", name="/web", state="paused")
+    coordinator = MagicMock(spec=UnraidSystemCoordinator)
+    coordinator.data = make_system_data(containers=[container])
+    coordinator.async_unpause_container = AsyncMock(
+        side_effect=UnraidAPIError(
+            "container already running" if already_running else "unpause failed"
+        )
+    )
+    coordinator.async_stop_container = AsyncMock()
+    coordinator.async_request_docker_refresh = AsyncMock()
+    switch = DockerContainerSwitch(coordinator, "uuid", "tower", container)
+    if already_running:
+        await switch.async_turn_off()
+        coordinator.async_stop_container.assert_awaited_once_with("ct:1")
+        coordinator.async_request_docker_refresh.assert_awaited_once()
+    else:
+        with pytest.raises(HomeAssistantError) as error:
+            await switch.async_turn_off()
+        assert error.value.translation_key == "container_stop_failed"
+        assert isinstance(error.value.__cause__, UnraidAPIError)
+        coordinator.async_stop_container.assert_not_awaited()
+        coordinator.async_request_docker_refresh.assert_not_awaited()
+
+
+@pytest.mark.parametrize("already_running", [True, False])
+async def test_paused_stop_refreshes_after_partial_success(already_running) -> None:
+    """A failed stop still publishes an unpause and preserves the stop error."""
+    container = DockerContainer(id="ct:1", name="/web", state="PAUSED")
+    coordinator = MagicMock(spec=UnraidSystemCoordinator)
+    coordinator.data = make_system_data(containers=[container])
+    coordinator.async_unpause_container = AsyncMock(
+        side_effect=UnraidAPIError("container already running")
+        if already_running
+        else None
+    )
+    stop_error = UnraidAPIError("stop denied")
+    coordinator.async_stop_container = AsyncMock(side_effect=stop_error)
+
+    async def refresh() -> None:
+        coordinator.data = make_system_data(
+            containers=[DockerContainer(id="ct:1", name="/web", state="RUNNING")]
+        )
+
+    coordinator.async_request_docker_refresh = AsyncMock(side_effect=refresh)
+    switch = DockerContainerSwitch(coordinator, "uuid", "tower", container)
+    with pytest.raises(HomeAssistantError) as error:
+        await switch.async_turn_off()
+    assert error.value.translation_key == "container_stop_failed"
+    assert error.value.__cause__ is stop_error
+    coordinator.async_unpause_container.assert_awaited_once_with("ct:1")
+    coordinator.async_stop_container.assert_awaited_once_with("ct:1")
+    coordinator.async_request_docker_refresh.assert_awaited_once()
+    assert switch.extra_state_attributes["status"] == "RUNNING"

@@ -21,24 +21,22 @@ dependencies = [
     "homeassistant>=2026.9.0",
     "aiohttp>=3.14.3",
     "pydantic>=2.13.4",
-    "unraid-api>=1.13.1",
+    "unraid-api>=1.16.2",
 ]
 
 [project.optional-dependencies]
 test = [
-    "pytest>=9.0.3",
-    "pytest-asyncio>=1.4.0",
+    "homeassistant==2026.11.0",
+    "pytest-homeassistant",
     "pytest-cov>=7.0.0",
-    "pytest-homeassistant-custom-component>=0.13.322",
     "pytest-timeout>=2.4.0",
-    "syrupy>=5.5.3",
 ]
 dev = [
     # Testing (shared with the `test` extra)
     "ha-unraid[test]",
 
     # Linting and formatting
-    "ruff==0.17.0",
+    "ruff==0.17.7",
     "pre-commit>=4.6.2",
 
     # Type checking
@@ -78,6 +76,7 @@ ignore = [
 "tests/*" = ["S101"]      # Allow assert in tests
 
 [tool.pytest.ini_options]
+pythonpath = ["."]
 testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
@@ -85,6 +84,7 @@ python_files = ["test_*.py"]
 python_classes = ["Test*"]
 python_functions = ["test_*"]
 addopts = [
+    "-p", "no:respx",
     "--strict-markers",
     "--strict-config",
     "--cov=custom_components.unraid",
@@ -93,6 +93,14 @@ addopts = [
 ]
 markers = [
     "slow: marks tests as slow (deselect with '-m \"not slow\"')",
+]
+# Deprecation warnings raised from the integration's own modules are errors.
+# The module field is a regex matched from the start of the warning's module;
+# (\.|$) covers every submodule but not e.g. custom_components.unraidx.
+# Third-party deprecations keep the default action.
+filterwarnings = [
+    'error::DeprecationWarning:custom_components\.unraid(\.|$)',
+    'error::PendingDeprecationWarning:custom_components\.unraid(\.|$)',
 ]
 
 [tool.coverage.run]
@@ -139,12 +147,14 @@ disallow_untyped_defs = false
 # - PyJWT 2026 advisory set fixed in 2.13.0
 # - pyOpenSSL CVE-2026-27459 (DTLS cookie buffer overflow)
 # - pyOpenSSL CVE-2026-27448 (TLS connection bypass)
+#   Use a release compatible with cryptography 50.
 # - cryptography GHSA-m959-cc7f-wv43 (incomplete DNS name constraint)
 # - cryptography GHSA-p423-j2cm-9vmq (buffer overflow non-contiguous buffers)
 # - cryptography GHSA-537c-gmf6-5ccf (vulnerable OpenSSL in wheels)
 # - pip PYSEC-2026-196
 # - uv GHSA-pjjw-68hj-v9mw (arbitrary file deletion through RECORD entries)
 # - Pygments CVE-2026-4539 / GHSA-5239-wwwm-4pmq (ReDoS in GUID regex)
+# - Pillow GHSA-78g4-xqwv-q3g8 and related decoder advisories fixed in 13.0.0
 #
 # NOT overridden: zeroconf CVE-2026-47180/47183/47184. Home Assistant's
 # `zeroconf` integration manifest hard-pins `zeroconf==0.148.0` and reinstalls
@@ -155,12 +165,17 @@ disallow_untyped_defs = false
 override-dependencies = [
     "aiohttp>=3.14.1",
     "pyjwt>=2.13.0",
-    "pyopenssl>=26.0.0",
+    "pyopenssl>=26.4.0",
     "cryptography>=48.0.1",
     "pip>=26.1.2",
     "uv>=0.11.6",
     "pygments>=2.20.0",
+    "pillow>=13.0.0",
 ]
+
+# Core 2026.11.0: update the test HA pin and plugin commit together.
+[tool.uv.sources]
+pytest-homeassistant = { git = "https://github.com/home-assistant/core.git", rev = "74cf5a49c63ed8d4d87717844bf14f79c28c9cea", subdirectory = "packages/pytest-homeassistant" }
 
 [tool.bandit]
 targets = ["custom_components/unraid"]

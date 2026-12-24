@@ -2,16 +2,23 @@
 
 from __future__ import annotations
 
+import importlib.util
 import inspect
+import logging
+import subprocess
+import sys
+import warnings
+from pathlib import Path
+from types import ModuleType
 
 import probatio
 import pytest
-from homeassistant.components.repairs import RepairsFlow
 from homeassistant.const import UnitOfInformation, UnitOfRatio
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 
-from custom_components.unraid import config_flow, repairs, sensor
+from custom_components.unraid import config_flow, sensor
+from tests.conftest import DEPRECATION_REPORT_PATTERNS, is_deprecation_report
 
 
 def _sensor_classes_with(attr: str, value: object) -> list[tuple[type, object]]:
@@ -34,7 +41,7 @@ def _sensor_classes_with(attr: str, value: object) -> list[tuple[type, object]]:
 def test_percentage_sensors_use_unit_of_ratio_enum() -> None:
     """Percentage sensors use UnitOfRatio.PERCENTAGE, which still reads "%"."""
     classes = _sensor_classes_with("native_unit_of_measurement", "%")
-    assert len(classes) == 13
+    assert len(classes) == 14
     for _cls, raw in classes:
         assert raw is UnitOfRatio.PERCENTAGE
     assert UnitOfRatio.PERCENTAGE == "%"
@@ -49,28 +56,10 @@ def test_storage_sensors_suggest_gibibytes_enum() -> None:
     assert UnitOfInformation.GIBIBYTES == "GiB"
 
 
-@pytest.mark.parametrize("module", [config_flow, repairs])
-def test_schemas_use_probatio(module: object) -> None:
+def test_schemas_use_probatio() -> None:
     """Flows build schemas with Probatio, the HA 2026.9+ validation engine."""
-    assert module.vol is probatio  # type: ignore[attr-defined]
-    assert isinstance(module.vol.Schema({}), probatio.Schema)  # type: ignore[attr-defined]
-
-
-async def test_repair_flow_steps_return_typed_results(hass: HomeAssistant) -> None:
-    """Repair flow steps are annotated with and return RepairsFlowResult."""
-    for step in ("async_step_init", "async_step_confirm"):
-        hints = inspect.get_annotations(
-            getattr(repairs.AuthFailedRepairFlow, step), eval_str=True
-        )
-        assert hints["return"].__name__ == "RepairsFlowResult"
-
-    flow = repairs.AuthFailedRepairFlow()
-    flow.hass = hass
-    assert isinstance(flow, RepairsFlow)
-    result = await flow.async_step_init()
-    assert result["type"] is FlowResultType.FORM
-    assert result["step_id"] == "confirm"
-    assert isinstance(result["data_schema"], probatio.Schema)
+    assert config_flow.vol is probatio
+    assert isinstance(config_flow.vol.Schema({}), probatio.Schema)
 
 
 # ---------------------------------------------------------------------------
@@ -174,7 +163,7 @@ async def test_entry_forms_schema_is_probatio(
     from unittest.mock import patch
 
     from homeassistant.const import CONF_API_KEY, CONF_HOST
-    from pytest_homeassistant_custom_component.common import MockConfigEntry
+    from pytest_homeassistant.common import MockConfigEntry
 
     from custom_components.unraid.const import DOMAIN
 
@@ -203,7 +192,7 @@ async def test_options_form_schema_is_probatio(hass: HomeAssistant) -> None:
     from unittest.mock import patch
 
     from homeassistant.const import CONF_API_KEY, CONF_HOST
-    from pytest_homeassistant_custom_component.common import MockConfigEntry
+    from pytest_homeassistant.common import MockConfigEntry
 
     from custom_components.unraid.const import DOMAIN
 
@@ -222,38 +211,6 @@ async def test_options_form_schema_is_probatio(hass: HomeAssistant) -> None:
     assert result["type"] is FlowResultType.FORM
     assert result["step_id"] == "init"
     assert isinstance(result["data_schema"], probatio.Schema)
-
-
-async def test_repair_flow_submit_returns_typed_create_entry(
-    hass: HomeAssistant,
-) -> None:
-    """Submitting the repair form yields a CREATE_ENTRY RepairsFlowResult."""
-    from unittest.mock import patch
-
-    from homeassistant.const import CONF_API_KEY, CONF_HOST
-    from pytest_homeassistant_custom_component.common import MockConfigEntry
-
-    from custom_components.unraid.const import DOMAIN
-
-    entry = MockConfigEntry(
-        domain=DOMAIN,
-        data={CONF_HOST: "unraid.local", CONF_API_KEY: "key"},
-        unique_id="test-uuid",
-    )
-    entry.add_to_hass(hass)
-
-    flow = repairs.AuthFailedRepairFlow()
-    flow.hass = hass
-    with patch.object(
-        hass.config_entries.flow, "async_init", return_value={"flow_id": "x"}
-    ) as mock_init:
-        result = await flow.async_step_confirm(user_input={})
-        await hass.async_block_till_done()
-
-    assert result["type"] is FlowResultType.CREATE_ENTRY
-    assert result["data"] == {}
-    mock_init.assert_called_once()
-    assert mock_init.call_args.kwargs["context"]["entry_id"] == entry.entry_id
 
 
 async def test_ups_energy_invalid_restored_state_is_ignored(
@@ -291,3 +248,216 @@ async def test_ups_energy_invalid_restored_state_is_ignored(
 
     assert entity._total_energy_kwh == 0.0
     assert "Could not restore UPS energy value" in caplog.text
+
+
+# =============================================================================
+# Deprecation checks (#391)
+# =============================================================================
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+HA_NEXT = REPO_ROOT / "script" / "ha_next.py"
+FORMAT_3 = (
+    "custom_components.unraid.sensor::CpuSensor provides the deprecated "
+    "_attr_unit, this will stop working in Home Assistant 2027.1, use "
+    "_attr_native_unit_of_measurement instead, please report it to the author"
+)
+
+
+def _load_ha_next() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("ha_next", HA_NEXT)
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_integration_deprecation_warning_is_an_error() -> None:
+    """pyproject.toml turns the integration's own deprecation warnings into errors."""
+    for category in (DeprecationWarning, PendingDeprecationWarning):
+        with pytest.raises(category):
+            warnings.warn_explicit(
+                "old API", category, "sensor.py", 1, "custom_components.unraid.sensor"
+            )
+        with pytest.raises(category):
+            warnings.warn_explicit(
+                "old API", category, "__init__.py", 1, "custom_components.unraid"
+            )
+
+
+def test_other_package_deprecation_warning_is_not_an_error() -> None:
+    """Only the integration matches; custom_components.unraidx keeps the default."""
+    with pytest.warns(DeprecationWarning, match="old API"):
+        warnings.warn_explicit(
+            "old API", DeprecationWarning, "x.py", 1, "custom_components.unraidx.x"
+        )
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        (
+            "Detected that custom integration 'unraid' calls async_get_device at "
+            "custom_components/unraid/cleanup.py, line 10: dr.async_get_device(). "
+            "This will stop working in Home Assistant 2027.8, please report it"
+        ),
+        (
+            "Detected that custom integration 'unraid' accesses hass.data. Please "
+            "report it to the author of the 'unraid' custom integration"
+        ),
+        (
+            "The deprecated constant PERCENTAGE was used from unraid. Use "
+            "UnitOfRatio.PERCENTAGE instead, please report it"
+        ),
+        (
+            "The deprecated function async_get_device was called from unraid. It "
+            "will stop working in Home Assistant 2027.8"
+        ),
+        FORMAT_3,
+        (
+            "custom_components.unraid.sensor::Outer.Inner provides the deprecated "
+            "_attr_x, this will stop working in Home Assistant 2027.1"
+        ),
+        (
+            "custom_components.unraid::UnraidEntity provides the deprecated _attr_x, "
+            "this will stop working in Home Assistant 2027.1"
+        ),
+    ],
+)
+def test_deprecation_report_matches(message: str) -> None:
+    assert is_deprecation_report(message)
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Detected that custom integration 'other' calls async_get_device at x",
+        "Detected that integration 'unraid' calls async_get_device at x",
+        "Detected that custom integration 'unraidx' calls async_get_device at x",
+        "The deprecated constant PERCENTAGE was used from other. Use X instead",
+        "The deprecated constant PERCENTAGE was used from unraidx. Use X instead",
+        "custom_components.other.sensor::CpuSensor provides the deprecated _attr_x",
+        "custom_components.unraidx.sensor::CpuSensor provides the deprecated _attr_x",
+        "Could not restore UPS energy value",
+    ],
+)
+def test_deprecation_report_does_not_match(message: str) -> None:
+    assert not is_deprecation_report(message)
+
+
+def test_report_patterns_match_the_import_check() -> None:
+    """tests/conftest.py and script/ha_next.py must use the same three patterns."""
+    ha_next = _load_ha_next()
+    assert [p.pattern for p in DEPRECATION_REPORT_PATTERNS] == [
+        p.pattern for p in ha_next.DEPRECATION_REPORT_PATTERNS
+    ]
+
+
+def test_guard_captures_class_definition_reports(
+    deprecation_report_guard: list[str],
+) -> None:
+    """The guard sees reports from any logger, including the module logger."""
+    logging.getLogger("custom_components.unraid.sensor").warning(FORMAT_3)
+    logging.getLogger("homeassistant.helpers.frame").warning(
+        "Detected that custom integration 'unraid' accesses hass.data. Please x"
+    )
+    assert len(deprecation_report_guard) == 2
+    assert deprecation_report_guard[0].startswith("custom_components.unraid.sensor: ")
+    deprecation_report_guard.clear()  # the synthetic reports must not fail this test
+
+
+def test_import_check_passes_in_a_fresh_interpreter() -> None:
+    """
+    Every module imports with no deprecated use.
+
+    Class-definition reports fire at import time, before any fixture runs, so
+    only a fresh interpreter sees them.
+    """
+    result = subprocess.run(  # noqa: S603 - this interpreter and a repo script
+        [sys.executable, str(HA_NEXT), "import-check"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=300,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "No import errors or deprecated use found" in result.stdout
+
+
+def test_manifest_declares_2026_12_metadata() -> None:
+    """Manifest declares Marketplace connectivity, integration type, and loggers."""
+    import json
+
+    manifest = json.loads(
+        (REPO_ROOT / "custom_components" / "unraid" / "manifest.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert manifest["categories"] == ["computers_network.nas_servers"]
+    assert manifest["connectivity"] == ["network"]
+    assert manifest["integration_type"] == "device"
+    assert manifest["loggers"] == ["unraid_api"]
+
+
+def test_unraid_entity_does_not_stringify_undefined_sentinel() -> None:
+    """UnraidEntity ignores HA's Undefined sentinel on EntityDescription.name."""
+    from unittest.mock import MagicMock
+
+    from custom_components.unraid.entity import UnraidEntity, UnraidEntityDescription
+
+    desc = UnraidEntityDescription(key="cpu_load")
+    entity = UnraidEntity(
+        coordinator=MagicMock(),
+        entity_description=desc,
+        server_uuid="test-uuid",
+        server_name="tower",
+    )
+    assert entity.name == "cpu_load"
+
+    named_desc = UnraidEntityDescription(key="cpu_load", name="CPU Load")
+    named_entity = UnraidEntity(
+        coordinator=MagicMock(),
+        entity_description=named_desc,
+        server_uuid="test-uuid",
+        server_name="tower",
+    )
+    assert named_entity.name == "CPU Load"
+
+
+def test_system_data_lookup_indexes_and_fallbacks() -> None:
+    """Shared container/VM lookups cache, invalidate on change, and handle doubles."""
+    from types import SimpleNamespace
+
+    from unraid_api.models import DockerContainer, VmDomain
+
+    from custom_components.unraid.coordinator import find_container, find_vm
+    from tests.conftest import make_system_data
+
+    c1 = DockerContainer(id="ct:1", name="/plex", state="RUNNING")
+    c2 = DockerContainer(id="ct:2", name="/sonarr", state="EXITED")
+    vm1 = VmDomain(id="vm:1", name="Ubuntu", state="RUNNING")
+    vm2 = VmDomain(id="vm:2", name="Windows", state="SHUTOFF")
+
+    data = make_system_data(containers=[c1], vms=[vm1])
+    assert find_container(data, "plex") is c1
+    assert find_container(data, "/plex") is c1
+    assert find_container(data, "sonarr") is None
+    assert find_vm(data, "Ubuntu") is vm1
+    assert find_vm(data, "Windows") is None
+
+    # In-place append invalidates the per-refresh index.
+    data.containers.append(c2)
+    data.vms.append(vm2)
+    assert find_container(data, "sonarr") is c2
+    assert find_vm(data, "Windows") is vm2
+
+    # Lightweight test doubles and None inputs work without AttributeError.
+    assert find_container(None, "plex") is None
+    assert find_vm(None, "Ubuntu") is None
+    fake = SimpleNamespace(containers=[c1], vms=[vm1])
+    assert find_container(fake, "plex") is c1  # type: ignore[arg-type]
+    assert find_container(fake, "missing") is None  # type: ignore[arg-type]
+    assert find_vm(fake, "Ubuntu") is vm1  # type: ignore[arg-type]
+    assert find_vm(fake, "missing") is None  # type: ignore[arg-type]

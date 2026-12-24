@@ -13,7 +13,7 @@ from homeassistant import config_entries
 from homeassistant.const import CONF_API_KEY, CONF_HOST, CONF_PORT, CONF_SSL
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant.common import MockConfigEntry
 from unraid_api.exceptions import (
     UnraidAuthenticationError,
     UnraidConnectionError,
@@ -29,9 +29,16 @@ from custom_components.unraid.config_flow import (
 )
 from custom_components.unraid.const import (
     CONF_ENABLE_CONTAINER_UPDATES,
+    CONF_ENABLE_DOCKER_MONITORING,
+    CONF_ENABLE_NETWORK_MONITORING,
+    CONF_ENABLE_SYSTEM_TEMPERATURE_MONITORING,
+    CONF_ENABLE_UPS_MONITORING,
+    CONF_ENABLE_VM_MONITORING,
     CONF_IGNORE_SSL,
     CONF_UPS_CAPACITY_VA,
     CONF_UPS_NOMINAL_POWER,
+    DEFAULT_ENABLE_DOCKER_MONITORING,
+    DEFAULT_ENABLE_VM_MONITORING,
     DEFAULT_PORT,
     DEFAULT_UPS_CAPACITY_VA,
     DEFAULT_UPS_NOMINAL_POWER,
@@ -2292,3 +2299,433 @@ async def test_handle_generic_error_maps_http_auth_status(
     )
     with pytest.raises(InvalidAuthError):
         flow._handle_generic_error(err)
+
+
+async def test_user_step_omits_docker_monitoring_and_defaults_options(
+    hass: HomeAssistant, mock_setup_entry: None, mock_api_client: MagicMock
+) -> None:
+    """User setup omits Docker and VM toggles and defaults them in options."""
+    form_result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": config_entries.SOURCE_USER}
+    )
+    assert form_result["type"] is FlowResultType.FORM
+    schema_keys = {str(k) for k in form_result["data_schema"].schema}
+    assert CONF_ENABLE_DOCKER_MONITORING not in schema_keys
+    assert CONF_ENABLE_VM_MONITORING not in schema_keys
+    assert CONF_ENABLE_NETWORK_MONITORING not in schema_keys
+    assert CONF_ENABLE_SYSTEM_TEMPERATURE_MONITORING not in schema_keys
+
+    with patch(
+        "custom_components.unraid.config_flow.UnraidClient",
+        return_value=mock_api_client,
+    ):
+        create_result = await hass.config_entries.flow.async_configure(
+            form_result["flow_id"],
+            {CONF_HOST: "unraid.local", CONF_API_KEY: "valid-api-key"},
+        )
+
+    assert create_result["type"] is FlowResultType.CREATE_ENTRY
+    entry = create_result["result"]
+    assert entry.options[CONF_ENABLE_DOCKER_MONITORING] is (
+        DEFAULT_ENABLE_DOCKER_MONITORING
+    )
+    assert entry.options[CONF_ENABLE_VM_MONITORING] is DEFAULT_ENABLE_VM_MONITORING
+    assert entry.options[CONF_ENABLE_NETWORK_MONITORING] is True
+    assert entry.options[CONF_ENABLE_SYSTEM_TEMPERATURE_MONITORING] is True
+    assert CONF_ENABLE_DOCKER_MONITORING not in entry.data
+    assert CONF_ENABLE_VM_MONITORING not in entry.data
+    assert CONF_ENABLE_NETWORK_MONITORING not in entry.data
+    assert CONF_ENABLE_SYSTEM_TEMPERATURE_MONITORING not in entry.data
+
+
+async def test_options_flow_docker_monitoring_order_default_and_persistence(
+    hass: HomeAssistant, mock_setup_entry: None
+) -> None:
+    """Options flow orders Docker and VM toggles, defaults True, saves False."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="tower",
+        data={CONF_HOST: "unraid.local", CONF_API_KEY: "key"},
+        options={},
+        unique_id="test-uuid",
+    )
+    entry.add_to_hass(hass)
+
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "init"
+
+    schema_keys = list(result["data_schema"].schema)
+    schema_key_names = [str(k) for k in schema_keys]
+    assert CONF_ENABLE_DOCKER_MONITORING in schema_key_names
+    assert CONF_ENABLE_CONTAINER_UPDATES in schema_key_names
+    assert CONF_ENABLE_VM_MONITORING in schema_key_names
+    assert schema_key_names.index(
+        CONF_ENABLE_DOCKER_MONITORING
+    ) < schema_key_names.index(CONF_ENABLE_CONTAINER_UPDATES)
+    assert schema_key_names.index(
+        CONF_ENABLE_CONTAINER_UPDATES
+    ) < schema_key_names.index(CONF_ENABLE_VM_MONITORING)
+
+    docker_marker = next(
+        k for k in schema_keys if str(k) == CONF_ENABLE_DOCKER_MONITORING
+    )
+    vm_marker = next(k for k in schema_keys if str(k) == CONF_ENABLE_VM_MONITORING)
+    assert docker_marker.default() is True
+    assert vm_marker.default() is True
+
+    result2 = await hass.config_entries.options.async_configure(
+        result["flow_id"],
+        {
+            CONF_ENABLE_DOCKER_MONITORING: False,
+            CONF_ENABLE_VM_MONITORING: False,
+        },
+    )
+    assert result2["type"] is FlowResultType.CREATE_ENTRY
+    assert entry.options[CONF_ENABLE_DOCKER_MONITORING] is False
+    assert entry.options[CONF_ENABLE_CONTAINER_UPDATES] is True
+    assert entry.options[CONF_ENABLE_VM_MONITORING] is False
+
+
+async def test_reauth_and_reconfigure_do_not_add_docker_monitoring_to_data(
+    hass: HomeAssistant, mock_setup_entry: None, mock_api_client: MagicMock
+) -> None:
+    """Reauth and reconfigure do not write Docker or VM monitoring to data."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="tower",
+        data={CONF_HOST: "unraid.local", CONF_API_KEY: "old-key"},
+        options={
+            CONF_ENABLE_DOCKER_MONITORING: False,
+            CONF_ENABLE_VM_MONITORING: False,
+        },
+        unique_id="test-uuid",
+    )
+    entry.add_to_hass(hass)
+
+    reauth_init = await hass.config_entries.flow.async_init(
+        DOMAIN,
+        context={"source": config_entries.SOURCE_REAUTH, "entry_id": entry.entry_id},
+        data={CONF_HOST: "unraid.local"},
+    )
+    with patch(
+        "custom_components.unraid.config_flow.UnraidClient",
+        return_value=mock_api_client,
+    ):
+        reauth_done = await hass.config_entries.flow.async_configure(
+            reauth_init["flow_id"],
+            {CONF_API_KEY: "new-api-key"},
+        )
+    assert reauth_done["type"] is FlowResultType.ABORT
+    assert reauth_done["reason"] == "reauth_successful"
+    assert CONF_ENABLE_DOCKER_MONITORING not in entry.data
+    assert CONF_ENABLE_VM_MONITORING not in entry.data
+    assert entry.options[CONF_ENABLE_DOCKER_MONITORING] is False
+    assert entry.options[CONF_ENABLE_VM_MONITORING] is False
+
+    reconf_init = await hass.config_entries.flow.async_init(
+        DOMAIN,
+        context={
+            "source": config_entries.SOURCE_RECONFIGURE,
+            "entry_id": entry.entry_id,
+        },
+    )
+    with patch(
+        "custom_components.unraid.config_flow.UnraidClient",
+        return_value=mock_api_client,
+    ):
+        reconf_done = await hass.config_entries.flow.async_configure(
+            reconf_init["flow_id"],
+            {CONF_HOST: "192.168.1.100", CONF_API_KEY: "new-key"},
+        )
+    assert reconf_done["type"] is FlowResultType.ABORT
+    assert reconf_done["reason"] == "reconfigure_successful"
+    assert CONF_ENABLE_DOCKER_MONITORING not in entry.data
+    assert CONF_ENABLE_VM_MONITORING not in entry.data
+    assert entry.options[CONF_ENABLE_DOCKER_MONITORING] is False
+    assert entry.options[CONF_ENABLE_VM_MONITORING] is False
+
+
+async def test_options_flow_ups_monitoring_toggle_default_and_persistence(
+    hass: HomeAssistant, mock_setup_entry: None
+) -> None:
+    """The UPS monitoring toggle follows the VM toggle, defaults True, saves False."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="tower",
+        data={CONF_HOST: "unraid.local", CONF_API_KEY: "key"},
+        options={},
+        unique_id="test-uuid",
+    )
+    entry.add_to_hass(hass)
+
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    schema_keys = list(result["data_schema"].schema)
+    schema_key_names = [str(k) for k in schema_keys]
+    assert schema_key_names.index(CONF_ENABLE_VM_MONITORING) < (
+        schema_key_names.index(CONF_ENABLE_UPS_MONITORING)
+    )
+    ups_marker = next(k for k in schema_keys if str(k) == CONF_ENABLE_UPS_MONITORING)
+    assert ups_marker.default() is True
+
+    result2 = await hass.config_entries.options.async_configure(
+        result["flow_id"], {CONF_ENABLE_UPS_MONITORING: False}
+    )
+    assert result2["type"] is FlowResultType.CREATE_ENTRY
+    assert entry.options[CONF_ENABLE_UPS_MONITORING] is False
+
+
+@pytest.mark.parametrize(
+    ("saved_options", "expected_default"),
+    [({}, True), ({CONF_ENABLE_NETWORK_MONITORING: False}, False)],
+)
+async def test_options_flow_network_monitoring_toggle(
+    hass: HomeAssistant,
+    mock_setup_entry: None,
+    saved_options: dict[str, bool],
+    expected_default: bool,
+) -> None:
+    """The network toggle follows the UPS toggle, shows the saved value, saves."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="tower",
+        data={CONF_HOST: "unraid.local", CONF_API_KEY: "key"},
+        options=saved_options,
+        unique_id="test-uuid",
+    )
+    entry.add_to_hass(hass)
+
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    schema_keys = list(result["data_schema"].schema)
+    schema_key_names = [str(k) for k in schema_keys]
+    assert schema_key_names.index(CONF_ENABLE_UPS_MONITORING) < (
+        schema_key_names.index(CONF_ENABLE_NETWORK_MONITORING)
+    )
+    marker = next(k for k in schema_keys if str(k) == CONF_ENABLE_NETWORK_MONITORING)
+    assert marker.default() is expected_default
+
+    result2 = await hass.config_entries.options.async_configure(
+        result["flow_id"], {CONF_ENABLE_NETWORK_MONITORING: not expected_default}
+    )
+    assert result2["type"] is FlowResultType.CREATE_ENTRY
+    assert entry.options[CONF_ENABLE_NETWORK_MONITORING] is (not expected_default)
+
+
+@pytest.mark.parametrize(
+    ("saved_options", "expected_default"),
+    [({}, True), ({CONF_ENABLE_SYSTEM_TEMPERATURE_MONITORING: False}, False)],
+)
+async def test_options_flow_system_temperature_monitoring_toggle(
+    hass: HomeAssistant,
+    mock_setup_entry: None,
+    saved_options: dict[str, bool],
+    expected_default: bool,
+) -> None:
+    """The system temperature toggle follows the network toggle and saves."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="tower",
+        data={CONF_HOST: "unraid.local", CONF_API_KEY: "key"},
+        options=saved_options,
+        unique_id="test-uuid",
+    )
+    entry.add_to_hass(hass)
+
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    schema_keys = list(result["data_schema"].schema)
+    schema_key_names = [str(k) for k in schema_keys]
+    network_index = schema_key_names.index(CONF_ENABLE_NETWORK_MONITORING)
+    assert schema_key_names[network_index + 1] == (
+        CONF_ENABLE_SYSTEM_TEMPERATURE_MONITORING
+    )
+    marker = next(
+        k for k in schema_keys if str(k) == CONF_ENABLE_SYSTEM_TEMPERATURE_MONITORING
+    )
+    assert marker.default() is expected_default
+
+    result2 = await hass.config_entries.options.async_configure(
+        result["flow_id"],
+        {CONF_ENABLE_SYSTEM_TEMPERATURE_MONITORING: not expected_default},
+    )
+    assert result2["type"] is FlowResultType.CREATE_ENTRY
+    assert entry.options[CONF_ENABLE_SYSTEM_TEMPERATURE_MONITORING] is (
+        not expected_default
+    )
+
+
+async def test_options_flow_hides_ups_fields_and_keeps_values_when_disabled(
+    hass: HomeAssistant, mock_setup_entry: None
+) -> None:
+    """UPS fields are hidden when UPS monitoring is off, and keep saved values."""
+
+    @dataclass
+    class MockSystemData:
+        ups_devices: list
+
+    @dataclass
+    class MockRuntimeData:
+        system_coordinator: MagicMock
+
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="tower",
+        data={CONF_HOST: "unraid.local", CONF_API_KEY: "key"},
+        options={
+            CONF_ENABLE_UPS_MONITORING: False,
+            CONF_UPS_CAPACITY_VA: 1000,
+            CONF_UPS_NOMINAL_POWER: 800,
+        },
+        unique_id="test-uuid",
+    )
+    entry.add_to_hass(hass)
+    mock_coordinator = MagicMock()
+    mock_coordinator.data = MockSystemData(
+        ups_devices=[UPSDevice(id="ups:1", name="APC")]
+    )
+    entry.runtime_data = MockRuntimeData(system_coordinator=mock_coordinator)
+
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    schema_key_names = [str(k) for k in result["data_schema"].schema]
+    assert CONF_UPS_CAPACITY_VA not in schema_key_names
+    assert CONF_UPS_NOMINAL_POWER not in schema_key_names
+
+    result2 = await hass.config_entries.options.async_configure(
+        result["flow_id"], {CONF_ENABLE_UPS_MONITORING: False}
+    )
+    assert result2["type"] is FlowResultType.CREATE_ENTRY
+    assert entry.options[CONF_UPS_CAPACITY_VA] == 1000
+    assert entry.options[CONF_UPS_NOMINAL_POWER] == 800
+
+
+@pytest.mark.parametrize(
+    ("saved_options", "expected_ups_options"),
+    [
+        (
+            {CONF_UPS_CAPACITY_VA: 1500, CONF_UPS_NOMINAL_POWER: 900},
+            {CONF_UPS_CAPACITY_VA: 1500, CONF_UPS_NOMINAL_POWER: 900},
+        ),
+        ({}, {}),
+    ],
+)
+async def test_options_flow_keeps_ups_values_when_no_ups_detected(
+    hass: HomeAssistant,
+    mock_setup_entry: None,
+    saved_options: dict[str, int],
+    expected_ups_options: dict[str, int],
+) -> None:
+    """Saving options with no UPS detected keeps saved UPS values, adds none."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="tower",
+        data={CONF_HOST: "unraid.local", CONF_API_KEY: "key"},
+        options=saved_options,
+        unique_id="test-uuid",
+    )
+    entry.add_to_hass(hass)
+
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    schema_key_names = [str(k) for k in result["data_schema"].schema]
+    assert CONF_UPS_CAPACITY_VA not in schema_key_names
+    assert CONF_UPS_NOMINAL_POWER not in schema_key_names
+
+    result2 = await hass.config_entries.options.async_configure(
+        result["flow_id"], {CONF_ENABLE_UPS_MONITORING: True}
+    )
+    assert result2["type"] is FlowResultType.CREATE_ENTRY
+    for key in (CONF_UPS_CAPACITY_VA, CONF_UPS_NOMINAL_POWER):
+        assert entry.options.get(key) == expected_ups_options.get(key)
+
+
+async def test_api_key_fields_use_password_selector(hass: HomeAssistant) -> None:
+    """User, reauth, and reconfigure forms mask API key inputs as passwords."""
+    from homeassistant.helpers.selector import TextSelector, TextSelectorType
+
+    user_result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": config_entries.SOURCE_USER}
+    )
+    user_validator = user_result["data_schema"].schema[CONF_API_KEY]
+    assert isinstance(user_validator, TextSelector)
+    assert user_validator.config["type"] == TextSelectorType.PASSWORD
+
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="tower",
+        data={CONF_HOST: "unraid.local", CONF_API_KEY: "old-key"},
+        unique_id="test-uuid",
+    )
+    entry.add_to_hass(hass)
+
+    for source in ("reauth", "reconfigure"):
+        form = await hass.config_entries.flow.async_init(
+            DOMAIN,
+            context={"source": source, "entry_id": entry.entry_id},
+            data=dict(entry.data) if source == "reauth" else None,
+        )
+        validator = form["data_schema"].schema[CONF_API_KEY]
+        assert isinstance(validator, TextSelector)
+        assert validator.config["type"] == TextSelectorType.PASSWORD
+
+
+async def test_user_reauth_and_reconfigure_strip_saved_credentials(
+    hass: HomeAssistant, mock_setup_entry: None, mock_api_client: MagicMock
+) -> None:
+    """Saved host and API key values are stripped of surrounding whitespace."""
+    with (
+        patch(
+            "custom_components.unraid.config_flow.UnraidClient",
+            return_value=mock_api_client,
+        ),
+        patch("custom_components.unraid.async_unload_entry", return_value=True),
+    ):
+        user_result = await hass.config_entries.flow.async_init(
+            DOMAIN,
+            context={"source": config_entries.SOURCE_USER},
+            data={"host": "  unraid.local  ", "api_key": "  valid-key  "},
+        )
+        await hass.async_block_till_done()
+        assert user_result["type"] is FlowResultType.CREATE_ENTRY
+        assert user_result["data"][CONF_HOST] == "unraid.local"
+        assert user_result["data"][CONF_API_KEY] == "valid-key"
+        entry = user_result["result"]
+
+        reauth_init = await hass.config_entries.flow.async_init(
+            DOMAIN,
+            context={
+                "source": config_entries.SOURCE_REAUTH,
+                "entry_id": entry.entry_id,
+            },
+            data=dict(entry.data),
+        )
+        blank_reauth = await hass.config_entries.flow.async_configure(
+            reauth_init["flow_id"], {CONF_API_KEY: "   "}
+        )
+        assert blank_reauth["type"] is FlowResultType.FORM
+        assert blank_reauth["errors"] == {CONF_API_KEY: "required"}
+
+        reauth_ok = await hass.config_entries.flow.async_configure(
+            blank_reauth["flow_id"], {CONF_API_KEY: "  new-key  "}
+        )
+        await hass.async_block_till_done()
+        assert reauth_ok["type"] is FlowResultType.ABORT
+        assert reauth_ok["reason"] == "reauth_successful"
+        assert entry.data[CONF_API_KEY] == "new-key"
+
+        reconfig_init = await hass.config_entries.flow.async_init(
+            DOMAIN,
+            context={
+                "source": config_entries.SOURCE_RECONFIGURE,
+                "entry_id": entry.entry_id,
+            },
+        )
+        reconfig_ok = await hass.config_entries.flow.async_configure(
+            reconfig_init["flow_id"],
+            {
+                CONF_HOST: "  nas.local  ",
+                CONF_PORT: 443,
+                CONF_API_KEY: "  reconfig-key  ",
+            },
+        )
+        await hass.async_block_till_done()
+        assert reconfig_ok["type"] is FlowResultType.ABORT
+        assert entry.data[CONF_HOST] == "nas.local"
+        assert entry.data[CONF_API_KEY] == "reconfig-key"
