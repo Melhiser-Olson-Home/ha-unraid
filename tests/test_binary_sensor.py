@@ -21,6 +21,7 @@ from unraid_api.models import (
     DockerContainer,
     InfoNetworkInterface,
     ParityCheck,
+    ParityHistoryEntry,
     PluginInstallOperation,
     RemoteAccess,
     Service,
@@ -338,6 +339,36 @@ def test_disk_health_extra_state_attributes_minimal(mock_storage_coordinator):
     assert "smart_status" not in attrs
     assert "standby" not in attrs
     assert "spinning" not in attrs
+    assert "rotational" not in attrs
+    assert "transport" not in attrs
+
+
+def test_disk_health_extra_state_attributes_drive_type(mock_storage_coordinator):
+    """Test rotational and transport are exposed on DiskHealthBinarySensor."""
+    ssd = ArrayDisk(
+        id="cache:1",
+        name="ssd",
+        type="CACHE",
+        status="DISK_OK",
+        device="nvme0n1",
+        temp=50,
+        isSpinning=True,
+        rotational=False,
+        transport="nvme",
+    )
+    mock_storage_coordinator.data = make_storage_data(
+        array_state="STARTED",
+        caches=[ssd],
+    )
+    sensor = DiskHealthBinarySensor(
+        coordinator=mock_storage_coordinator,
+        server_uuid="test-uuid",
+        server_name="tower",
+        disk=ssd,
+    )
+    attrs = sensor.extra_state_attributes
+    assert attrs["rotational"] is False
+    assert attrs["transport"] == "nvme"
 
 
 def test_disk_health_extra_state_attributes_no_data(
@@ -419,7 +450,7 @@ def test_parity_status_init(mock_storage_coordinator):
 
 
 def test_parity_status_is_on_running(mock_storage_coordinator):
-    """Test is_on returns True when parity check running."""
+    """Test is_on returns False when parity check running without errors."""
     mock_storage_coordinator.data = make_storage_data(
         array_state="STARTED",
         parity_status=ParityCheck(status="RUNNING", progress=50, errors=0),
@@ -429,14 +460,56 @@ def test_parity_status_is_on_running(mock_storage_coordinator):
         server_uuid="test-uuid",
         server_name="tower",
     )
-    assert sensor.is_on is True
+    assert sensor.is_on is False
 
 
 def test_parity_status_is_on_paused(mock_storage_coordinator):
-    """Test is_on returns True when parity check paused."""
+    """Test is_on returns False when parity check paused without errors."""
     mock_storage_coordinator.data = make_storage_data(
         array_state="STARTED",
         parity_status=ParityCheck(status="PAUSED", progress=50, errors=0),
+    )
+    sensor = ParityStatusBinarySensor(
+        coordinator=mock_storage_coordinator,
+        server_uuid="test-uuid",
+        server_name="tower",
+    )
+    assert sensor.is_on is False
+
+
+def test_parity_status_is_on_failed(mock_storage_coordinator):
+    """Test is_on returns True when parity check failed."""
+    mock_storage_coordinator.data = make_storage_data(
+        array_state="STARTED",
+        parity_status=ParityCheck(status="FAILED", progress=50, errors=0),
+    )
+    sensor = ParityStatusBinarySensor(
+        coordinator=mock_storage_coordinator,
+        server_uuid="test-uuid",
+        server_name="tower",
+    )
+    assert sensor.is_on is True
+
+
+def test_parity_status_is_on_running_with_errors(mock_storage_coordinator):
+    """Test is_on returns True when parity check running with errors."""
+    mock_storage_coordinator.data = make_storage_data(
+        array_state="STARTED",
+        parity_status=ParityCheck(status="RUNNING", progress=50, errors=3),
+    )
+    sensor = ParityStatusBinarySensor(
+        coordinator=mock_storage_coordinator,
+        server_uuid="test-uuid",
+        server_name="tower",
+    )
+    assert sensor.is_on is True
+
+
+def test_parity_status_is_on_completed_with_errors(mock_storage_coordinator):
+    """Test is_on returns True when parity check completed with errors."""
+    mock_storage_coordinator.data = make_storage_data(
+        array_state="STARTED",
+        parity_status=ParityCheck(status="COMPLETED", progress=100, errors=1),
     )
     sensor = ParityStatusBinarySensor(
         coordinator=mock_storage_coordinator,
@@ -458,6 +531,49 @@ def test_parity_status_is_on_completed(mock_storage_coordinator):
         server_name="tower",
     )
     assert sensor.is_on is False
+
+
+@pytest.mark.parametrize(
+    ("status", "history_errors", "expected"),
+    [
+        ("RUNNING", [0], None),
+        ("PAUSED", [3], None),
+        ("CANCELLED", [], None),
+        ("COMPLETED", [None], None),
+        ("CANCELLED", [0, 5], False),
+        ("COMPLETED", [2, 0], True),
+    ],
+)
+def test_parity_status_is_on_errors_unavailable(
+    mock_storage_coordinator, status, history_errors, expected
+):
+    """Test a missing live error count never reports a false healthy state."""
+    data = make_storage_data(
+        array_state="STARTED",
+        parity_status=ParityCheck(status=status, progress=50, errors=None),
+    )
+    data.parity_history = [ParityHistoryEntry(errors=e) for e in history_errors]
+    mock_storage_coordinator.data = data
+    sensor = ParityStatusBinarySensor(
+        coordinator=mock_storage_coordinator,
+        server_uuid="test-uuid",
+        server_name="tower",
+    )
+    assert sensor.is_on is expected
+
+
+def test_parity_status_is_on_failed_without_error_count(mock_storage_coordinator):
+    """Test FAILED reports a problem even when the error count is unavailable."""
+    mock_storage_coordinator.data = make_storage_data(
+        array_state="STARTED",
+        parity_status=ParityCheck(status="FAILED", errors=None),
+    )
+    sensor = ParityStatusBinarySensor(
+        coordinator=mock_storage_coordinator,
+        server_uuid="test-uuid",
+        server_name="tower",
+    )
+    assert sensor.is_on is True
 
 
 def test_parity_status_is_on_no_data(mock_storage_coordinator):
@@ -1594,6 +1710,72 @@ def test_container_update_available_attributes():
     assert attrs["state"] == "RUNNING"
 
 
+@pytest.mark.parametrize(
+    ("icon_url", "expected"),
+    [
+        (
+            "https://cdn.example.com/icons/nginx.png",
+            "https://cdn.example.com/icons/nginx.png",
+        ),
+        ("http://192.168.1.10:8080/icon.png", "http://192.168.1.10:8080/icon.png"),
+        (
+            "  https://cdn.example.com/trimmed.png  ",
+            "https://cdn.example.com/trimmed.png",
+        ),
+        ("/boot/config/plugins/compose.manager/projects/app/icon.svg", None),
+        ("javascript:alert(1)", None),
+        ("data:image/svg+xml,<svg/>", None),
+        ("ftp://cdn.example.com/icon.png", None),
+        ("", None),
+        (None, None),
+    ],
+)
+def test_container_update_available_entity_picture(
+    icon_url: str | None, expected: str | None
+) -> None:
+    """Test entity_picture allows only valid http(s) URLs."""
+    container = DockerContainer(
+        id="ct:1",
+        name="/nginx",
+        state="RUNNING",
+        iconUrl=icon_url,
+    )
+    coordinator = MagicMock(spec=UnraidSystemCoordinator)
+    coordinator.data = make_system_data(containers=[container])
+
+    sensor = ContainerUpdateAvailableBinarySensor(
+        coordinator=coordinator,
+        server_uuid="test-uuid",
+        server_name="tower",
+        container=container,
+    )
+
+    assert sensor.entity_picture == expected
+
+
+def test_container_update_available_entity_picture_no_data() -> None:
+    """Test entity_picture returns None when coordinator data or container is absent."""
+    container = DockerContainer(
+        id="ct:1",
+        name="/nginx",
+        state="RUNNING",
+        iconUrl="https://cdn.example.com/icons/nginx.png",
+    )
+    coordinator = MagicMock(spec=UnraidSystemCoordinator)
+    coordinator.data = None
+
+    sensor = ContainerUpdateAvailableBinarySensor(
+        coordinator=coordinator,
+        server_uuid="test-uuid",
+        server_name="tower",
+        container=container,
+    )
+    assert sensor.entity_picture is None
+
+    coordinator.data = make_system_data(containers=[])
+    assert sensor.entity_picture is None
+
+
 # =============================================================================
 # MoverActiveBinarySensor Tests
 # =============================================================================
@@ -2346,3 +2528,108 @@ async def test_setup_creates_disk_health_deduplicated(hass):
     ]
     assert len(health_sensors) == 1
     assert health_sensors[0].unique_id == "test-uuid-123_disk_health_disk_shared"
+
+
+@pytest.mark.parametrize(
+    ("spinning", "expected"), [(True, True), (False, False), (None, None)]
+)
+def test_disk_spin_status_is_on(mock_storage_coordinator, spinning, expected):
+    """Test spin status reflects the disk's isSpinning value."""
+    from custom_components.unraid.binary_sensor import DiskSpinStatusBinarySensor
+
+    disk = make_disk(isSpinning=spinning)
+    mock_storage_coordinator.data = make_storage_data(
+        array_state="STARTED", disks=[disk]
+    )
+    sensor = DiskSpinStatusBinarySensor(
+        coordinator=mock_storage_coordinator,
+        server_uuid="test-uuid",
+        server_name="tower",
+        disk=disk,
+    )
+    assert sensor._attr_unique_id == "test-uuid_disk_spin_status_disk:1"
+    assert sensor._attr_translation_key == "disk_spin_status"
+    assert sensor._attr_translation_placeholders == {"name": "Disk 1"}
+    assert sensor.is_on is expected
+
+
+def test_disk_spin_status_no_data_or_missing_disk(mock_storage_coordinator, mock_disk):
+    """Test is_on is None without data or when the disk is gone."""
+    from custom_components.unraid.binary_sensor import DiskSpinStatusBinarySensor
+
+    sensor = DiskSpinStatusBinarySensor(
+        coordinator=mock_storage_coordinator,
+        server_uuid="test-uuid",
+        server_name="tower",
+        disk=mock_disk,
+    )
+    mock_storage_coordinator.data = None
+    assert sensor.is_on is None
+
+    mock_storage_coordinator.data = make_storage_data(
+        array_state="STARTED", disks=[make_disk(id="disk:2", name="Disk 2")]
+    )
+    assert sensor.is_on is None
+
+
+async def test_setup_creates_disk_spin_status_including_new_disks(hass):
+    """Test spin sensors are created at setup and for disks added later."""
+    from custom_components.unraid.binary_sensor import (
+        DiskSpinStatusBinarySensor,
+        async_setup_entry,
+    )
+
+    storage_coordinator = MagicMock()
+    storage_coordinator.data = make_storage_data(
+        array_state="STARTED",
+        disks=[make_disk(rotational=True)],
+        caches=[
+            make_disk(id="ssd", name="ssd", rotational=False),
+            make_disk(id="unknown", name="unknown", rotational=None),
+        ],
+        boot=make_disk(id="flash", name="flash"),
+    )
+    system_coordinator = MagicMock()
+    system_coordinator.data = None
+    infra_coordinator = MagicMock()
+    infra_coordinator.data = None
+
+    mock_entry = MagicMock()
+    mock_entry.data = {"host": "192.168.1.100"}
+    mock_entry.runtime_data.server_info = {"uuid": "test-uuid-123"}
+    mock_entry.runtime_data.storage_coordinator = storage_coordinator
+    mock_entry.runtime_data.system_coordinator = system_coordinator
+    mock_entry.runtime_data.infra_coordinator = infra_coordinator
+
+    added_entities: list = []
+    await async_setup_entry(hass, mock_entry, added_entities.extend)
+
+    def spin_ids() -> list[str]:
+        return [
+            e.unique_id
+            for e in added_entities
+            if isinstance(e, DiskSpinStatusBinarySensor)
+        ]
+
+    assert spin_ids() == ["test-uuid-123_disk_spin_status_disk:1"]
+
+    # A disk appearing on a later coordinator refresh gets a sensor too.
+    storage_coordinator.data = make_storage_data(
+        array_state="STARTED",
+        disks=[
+            make_disk(rotational=True),
+            make_disk(id="disk:2", name="Disk 2", rotational=True),
+        ],
+        caches=[make_disk(id="ssd", name="ssd", rotational=False)],
+        boot=make_disk(id="flash", name="flash"),
+    )
+    listeners = [
+        call.args[0] for call in storage_coordinator.async_add_listener.call_args_list
+    ]
+    for listener in listeners:
+        listener()
+
+    assert spin_ids() == [
+        "test-uuid-123_disk_spin_status_disk:1",
+        "test-uuid-123_disk_spin_status_disk:2",
+    ]

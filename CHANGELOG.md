@@ -1,11 +1,224 @@
 # Changelog
 
-All notable changes to this project will be documented in this file.
+This file lists important changes to the project.
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
-and this project adheres to [Calendar Versioning](https://calver.org/) (YYYY.MM.MICRO), matching Home Assistant's versioning scheme.
+This file uses the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format.
+This project uses [Calendar Versioning](https://calver.org/) (YYYY.MM.MICRO), the format Home Assistant uses.
 
 ## [Unreleased]
+
+## [2026.12.5.1] - 2026-12-24
+
+Melhiser-Olson-Home fork release, based on upstream 2026.12.5. It includes all upstream changes from 2026.10.4 to 2026.12.5 below.
+
+### Changed
+
+- Use the upstream container pause and unpause buttons and Docker total memory sensors in place of the fork versions. Unique IDs are the same, so existing entities stay. The buttons are now unavailable when the action does not apply. The total sensors are unknown until every running container has a reading.
+- Keep these fork changes: recovery from frozen container statistics, the `status_detail` attribute on container switches, and unpausing when you turn on a paused container.
+
+## [2026.12.5] - 2026-12-19
+
+### Added
+
+- Add an **Enable network monitoring** option in the integration options flow ([#491](https://github.com/tinkerologie/ha-unraid/issues/491)). It is on by default. When it is off, the integration does not query per-interface network metrics or interface details. It does not create per-interface network sensors or link binary sensors, and it removes existing ones. Use it to lower the load on Unraid servers with many Docker network interfaces.
+- Add an **Enable system temperature monitoring** option in the integration options flow ([#498](https://github.com/tinkerologie/ha-unraid/issues/498)). It is on by default. When it is off, the integration requests system metrics without board and chassis temperatures. It removes the system temperature sensors and the average temperature sensor. CPU and disk temperatures remain. On API versions earlier than 4.37.6, the option has no effect.
+
+### Changed
+
+- The Docker, VM and Network dashboard cards now say that a monitoring option can be off when they find no resources ([#495](https://github.com/tinkerologie/ha-unraid/issues/495)). Filtered empty lists keep their current messages.
+- When **Enable virtual machine monitoring** is off, the integration no longer queries virtual machines on the Unraid server ([#497](https://github.com/tinkerologie/ha-unraid/issues/497)). Diagnostics then report 0 VMs.
+- Turning off **Enable Docker container monitoring** now stops all Docker requests to the Unraid server ([#496](https://github.com/tinkerologie/ha-unraid/issues/496)):
+  - The integration no longer queries containers or container update statuses, or subscribes to container statistics.
+  - It also removes the **Docker total CPU**, **Docker total memory %** and **Docker total memory used** sensors, and the **Container updates available** sensor.
+  - It also removes the **Check container updates** and **Update all containers** buttons. Turn the option on again to restore them.
+- Turning off **Enable container update sensors** now stops the container update-status request to the Unraid server ([#499](https://github.com/tinkerologie/ha-unraid/issues/499)):
+  - It removes the per-container update entities, the update-available binary sensors and the **Container updates available** sensor.
+  - It also removes the **Check container updates** and **Update all containers** buttons. Turn the option on again to restore them.
+  - Container switches, Docker totals and container statistics continue. With Docker monitoring off, the option has no further effect.
+
+## [2026.12.4] - 2026-12-18
+
+### Added
+
+- Add `entity_picture` to `ContainerUpdateAvailableBinarySensor` for valid HTTP and HTTPS icon URLs. Update binary sensors now show Docker container icons ([#489](https://github.com/tinkerologie/ha-unraid/issues/489)).
+
+## [2026.12.3] - 2026-12-18
+
+### Added
+
+- Show Docker container icons on the Docker Containers dashboard card in grid and list views ([#487](https://github.com/tinkerologie/ha-unraid/issues/487)):
+  - Put the container status dot on the bottom-right corner of each icon. Reduce the opacity of stopped container icons.
+  - Accept only HTTP and HTTPS icon URLs. Show a Docker icon when an icon URL is missing, not valid, or does not load.
+- Add `entity_picture` to `DockerContainerSwitch` for valid HTTP and HTTPS icon URLs so Home Assistant entity views show Docker container icons ([#487](https://github.com/tinkerologie/ha-unraid/issues/487)).
+
+### Fixed
+
+- Separate disk health from disk temperature on the Storage & Disks dashboard card ([#485](https://github.com/tinkerologie/ha-unraid/issues/485)):
+  - Use Unraid default temperature thresholds by disk type. HDDs warn above 45 °C and reach critical above 55 °C. SSDs and NVMe disks warn above 60 °C and reach critical above 70 °C.
+  - Keep healthy SSDs at normal temperatures free of Warning badges and critical temperature colors.
+  - Convert Fahrenheit disk temperature readings to Celsius before threshold comparison. Keep the sensor unit for display.
+- Expose `rotational` and `transport` attributes on `DiskTemperatureSensor` and `DiskHealthBinarySensor` when available ([#485](https://github.com/tinkerologie/ha-unraid/issues/485)).
+
+## [2026.12.2] - 2026-12-16
+
+### Changed
+
+- Require `unraid-api>=1.16.2` so array queries request `status` and I/O error counters for boot disks ([unraid-api#193](https://github.com/tinkerologie/unraid-api/issues/193)).
+
+## [2026.12.1] - 2026-12-14
+
+### Changed
+
+- Align integration metadata, diagnostics, config flows, and runtime handling with Home Assistant 2026.12 and later ([#479](https://github.com/tinkerologie/ha-unraid/issues/479)):
+  - Add `connectivity` (`network`), `integration_type` (`device`), and `loggers` (`unraid_api`) to `manifest.json`. Align `quality_scale.yaml` with Core 2026.12 rule tiers.
+  - Define `ISSUE_KEYS_TO_REDACT` and `TO_REDACT` in `diagnostics.py` for Home Assistant 2027.1 repair-issue redaction. Use canonical `async_redact_data` and `StaticPathConfig` imports.
+  - Mask API key fields with a password text selector. Strip whitespace from saved host and API key values. Reject blank API keys during reauthentication.
+  - Guard entity description names against the Home Assistant `Undefined` sentinel. Validate container icon URLs to accept only `http` and `https` links.
+  - Index container and VM lookups per refresh on `UnraidSystemData`. Tie WebSocket subscription tasks to the config entry. Cap the cached container statistics map.
+
+### Fixed
+
+- Keep share usage sensors while the array is stopped. The Unraid API returns no shares while the array is stopped. Before, the integration removed all share usage sensors after 3 refreshes. The sensors returned only after an integration reload. Now the sensors stay until the array starts ([#477](https://github.com/tinkerologie/ha-unraid/issues/477)).
+- Create share usage sensors for shares that appear after setup, without an integration reload. This also applies when Home Assistant starts while the array is stopped. When a removed share returns, its sensor keeps its entity ID and long-term statistics ([#477](https://github.com/tinkerologie/ha-unraid/issues/477)).
+- Count a missing disk or share only once for each storage refresh. Cleanup also runs after each system refresh, which occurs more frequently. Before, cleanup counted the same storage data again after each system refresh. As a result, a disk or share that was missing from one storage refresh was removed after approximately 1 minute. Now cleanup removes a disk or share after 3 storage refreshes without it ([#477](https://github.com/tinkerologie/ha-unraid/issues/477)).
+
+## [2026.12.0] - 2026-12-03
+
+### Added
+
+- Add a read-only **Disk spin status** binary sensor for each rotational array, parity and cache disk. It is on when the disk is spinning and off when it is in standby, so spin history can be plotted on a dashboard. Sensors for disks added later appear without a reload.
+- Add **Enable Docker container monitoring** and **Enable virtual machine monitoring** options in the integration options flow ([#448](https://github.com/tinkerologie/ha-unraid/issues/448)). When an option is off, the integration skips discovery and removes existing entities for that category. Server-level Docker summary entities, system, storage, and UPS entities remain.
+- Add an **Enable UPS monitoring** option in the integration options flow ([#469](https://github.com/tinkerologie/ha-unraid/issues/469)). It is on by default. When it is off, the integration does not query UPS devices or subscribe to UPS updates, and it removes existing UPS entities. Use it when another integration, such as NUT, supplies the UPS data. With this setting, the Unraid API does not log UPS query errors. When no UPS is found or UPS monitoring is off, saving the options keeps the saved UPS capacity and nominal power values. Before, saving the options removed them.
+
+### Changed
+
+- Require `unraid-api>=1.16.1` to eliminate the blocking `import_module` warning when reading Unraid notifications ([unraid-api#178](https://github.com/tinkerologie/unraid-api/issues/178)).
+- Raise `UpdateFailedUnreachable` on Home Assistant 2026.12 and later when the Unraid server cannot be reached. Home Assistant logs outages once at info level instead of error level ([#457](https://github.com/tinkerologie/ha-unraid/issues/457)).
+- Reduce UPS queries to a server without a UPS daemon (for example, apcupsd is off because NUT controls the UPS). The Unraid API logs an error with a stack trace for each rejected query. After 3 consecutive rejections, the integration queries UPS devices every 15 minutes instead of every 30 seconds. Connection errors and timeouts do not count. A UPS event from the WebSocket subscription starts the UPS queries again at the next poll. If the integration found a UPS since the last start, it queries UPS devices on each poll. To add entities for a new UPS, reload the integration ([#465](https://github.com/tinkerologie/ha-unraid/issues/465)).
+- Mark GitHub-only sections of `README.md` (badges, installation instructions, development, contributing, and license) with `ha-marketplace:exclude` comments so the Home Assistant Marketplace shows only user-facing integration documentation.
+
+### Fixed
+
+- Create entities for a dynamic resource again when the resource returns after Home Assistant removes its entities, without an integration reload ([#464](https://github.com/tinkerologie/ha-unraid/issues/464)).
+
+## [2026.11.3] - 2026-11-17
+
+### Added
+
+- Show data rebuilds, parity syncs, checks, and disk clears in the array operation sensors and storage card ([#439](https://github.com/tinkerologie/ha-unraid/issues/439)).
+
+### Fixed
+
+- Show `unknown` when Unraid cannot determine if a Docker container update is available. Count only containers with a known available update ([#422](https://github.com/tinkerologie/ha-unraid/issues/422), [#444](https://github.com/tinkerologie/ha-unraid/issues/444)).
+- Count each successful VM inventory once before entity cleanup. Restore the entities if a VM with the same name returns ([#438](https://github.com/tinkerologie/ha-unraid/issues/438)).
+
+## [2026.11.2] - 2026-11-10
+
+### Changed
+
+- Apply ASD-STE100 Issue 9 to project documentation. Add a writing guide for contributors.
+- Deliver notification events through a module for each server. The module uses the typed notification reader in unraid-api 1.16.0 ([#427](https://github.com/tinkerologie/ha-unraid/issues/427)).
+
+### Removed
+
+- Stop creating the Docker statistics repair and clear existing notices. Docker sensors continue to use the statistics stream ([#423](https://github.com/tinkerologie/ha-unraid/issues/423)).
+
+### Fixed
+
+- Restore both HA Next checks with the renamed Home Assistant pytest plugin. Use Home Assistant 2026.11.0 for the test baseline ([#431](https://github.com/tinkerologie/ha-unraid/issues/431), [#432](https://github.com/tinkerologie/ha-unraid/issues/432)).
+
+- Count each successful Docker inventory observation once before entity cleanup. The integration finds the entities again if you create a container with the same name. It does this without a reload ([#426](https://github.com/tinkerologie/ha-unraid/issues/426)).
+
+### Added
+
+- Add a glossary and architecture decision records. The records link to the code and regression tests.
+
+
+## [2026.11.1] - 2026-11-05
+
+### Changed
+
+- A rejected API key now raises only Home Assistant's own reauthentication repair, instead of that one plus a second "Authentication Failed" repair from the integration. Leftover "Authentication Failed" repairs from earlier releases are removed when the integration loads ([#420](https://github.com/tinkerologie/ha-unraid/issues/420)).
+
+## [2026.11.0] - 2026-11-05
+
+### Added
+
+- A repair notice appears when running containers send no Docker statistics for 5 minutes, explaining that the Docker sensors are frozen or Unknown and that `unraid-api restart` usually restores them. It clears on its own ([#406](https://github.com/tinkerologie/ha-unraid/issues/406)).
+- Catch Home Assistant deprecations in CI ([#391](https://github.com/tinkerologie/ha-unraid/issues/391)):
+  - The test suite fails when the integration raises a deprecation warning or Home Assistant logs a deprecation report about it, including the class-definition report added in 2026.11. A fresh-interpreter import check of every module runs as part of the tests.
+  - A weekly, non-blocking **HA Next** workflow tests the newest Home Assistant on PyPI (betas included) and Core `dev`, and keeps one `ha-next` issue per channel open while it fails.
+  - A weekly **HA dev blog watch** opens a `ha-dev-blog` issue for each developer blog post that announces a change to code the integration uses.
+
+### Changed
+
+- Test tooling uses the official `pytest-home-assistant` plugin pinned to a matching Core commit. HA Next runs the full pytest suite on beta, release and dev targets. Automatic development commands refuse to downgrade a newer installed Home Assistant to the test pin. The minimum runtime Home Assistant version remains unchanged ([#413](https://github.com/tinkerologie/ha-unraid/issues/413)).
+- Device metadata tests compare complete `DeviceInfo` objects, supporting the Home Assistant 2026.11 dataclass without relying on its temporary dictionary compatibility layer while retaining support for earlier Home Assistant versions ([#410](https://github.com/tinkerologie/ha-unraid/issues/410)).
+- Releases ship `unraid.zip` with the integration's files at the zip root, built reproducibly from the files Git tracks and checked before publishing (manifest version, Python and frontend imports, card bundles). `hacs.json` sets `zip_release` and `filename`, so HACS and the Marketplace install this zip and show its download count. Releases published before this change don't carry the zip and can fail to download through HACS or the Marketplace ([#390](https://github.com/tinkerologie/ha-unraid/issues/390)).
+- `SHA256SUMS` (in `sha256sum -c` format) replaces `SHA256SUM`, and each `unraid.zip` carries a signed build provenance attestation that `gh attestation verify` checks. Releases are published from a verified draft, so they work with release immutability ([#390](https://github.com/tinkerologie/ha-unraid/issues/390)).
+- On Home Assistant 2026.11 and later, changing the entity ID of the notifications event or a UPS energy sensor updates it in place instead of removing and re-adding it. The re-add fallback goes away in Home Assistant 2027.11 ([#394](https://github.com/tinkerologie/ha-unraid/issues/394)).
+- The manifest lists the `computers_network.nas_servers` category, so the Marketplace and the integrations catalog show Unraid under NAS & servers ([#394](https://github.com/tinkerologie/ha-unraid/issues/394)).
+- The dashboard card editors use Home Assistant's own form: a device picker limited to Unraid servers, text field, drop-down lists and switch, with Home Assistant's theming, keyboard and screen-reader behaviour. Defaults are shown but not written to the card's YAML. A `server` given by name, or an option value the card doesn't offer, opens the code editor instead of being rewritten ([#395](https://github.com/tinkerologie/ha-unraid/issues/395)).
+
+### Fixed
+
+- The Docker statistics repair is suppressed and cleared when no Docker statistics sensor is enabled for that server. Re-enabling statistics starts a fresh five-minute observation period ([#411](https://github.com/tinkerologie/ha-unraid/issues/411)).
+- **Parity status problem semantics and missing duration reporting** — `binary_sensor.parity_status` now reports `on` (Problem) only when a parity check fails or finds errors, not during every running check. Automations that used it to detect a running check should use `binary_sensor.parity_check_running`. It also sees errors found during a running check, as does `binary_sensor.parity_valid`. If the error count is unavailable, it uses the latest parity history entry on an idle server and stays unknown during a running check. `sensor.parity_check_elapsed` and `sensor.parity_check_estimated` now show real timings, and unknown instead of a misleading `0 s` when timing data is unavailable. Requires `unraid-api` 1.15.1 ([#403](https://github.com/tinkerologie/ha-unraid/issues/403)).
+- In narrow dashboard cards, the header status badge (such as the VM card's "1 Running") stays beside the title when it fits, instead of always dropping onto its own line. A long badge still wraps ([#400](https://github.com/tinkerologie/ha-unraid/issues/400)).
+- With Unraid API 4.37.8 or later, a stopped Docker or VM service (array stopped, Docker disabled, VM manager off) no longer makes every system entity unavailable, and VM switches, sensors and diagnostics show the VM UUID again. Requires `unraid-api` 1.14.1 ([#398](https://github.com/tinkerologie/ha-unraid/issues/398), [unraid-api#135](https://github.com/tinkerologie/unraid-api/issues/135)).
+- `script/hassfest` works with Home Assistant Core 2026.11 and later, which moved the validator into `packages/hassfest`, and repairs existing local Core caches ([#391](https://github.com/tinkerologie/ha-unraid/issues/391)).
+- With more than one Unraid server, each server now gets its own "Authentication Failed" repair issue: one server reconnecting no longer clears another server's issue, and **Fix** reauthenticates the server the issue is about. On Home Assistant 2026.11 the issue belongs to its config entry, and removing the entry removes the issue on every version ([#394](https://github.com/tinkerologie/ha-unraid/issues/394)).
+- The server card's details grid lines up: static and clickable details now share one box, so the right-hand columns and the second row no longer sit lower or indented ([#395](https://github.com/tinkerologie/ha-unraid/issues/395)).
+
+## [2026.10.5] - 2026-10-25
+
+### Security
+
+- Update the development lockfile to filelock 4.2.4, fixing [GHSA-v4x8-3wr5-3wq8](https://github.com/advisories/GHSA-v4x8-3wr5-3wq8), [GHSA-567q-5qvw-pf92](https://github.com/advisories/GHSA-567q-5qvw-pf92), and [GHSA-9vhv-jxww-xfm5](https://github.com/advisories/GHSA-9vhv-jxww-xfm5) in the pre-commit/virtualenv dependency chain ([#374](https://github.com/tinkerologie/ha-unraid/issues/374)).
+- Audit all Python extras, including test and development dependencies, in the existing pre-commit vulnerability check.
+
+### Added
+
+- Show cached Docker image, installed tag, update status and available project/registry/support links in Home Assistant's release-notes panel. Avoid referring to a missing link in update summaries. Actual target versions and changelogs remain dependent on upstream metadata ([#258](https://github.com/tinkerologie/ha-unraid/issues/258), [client #132](https://github.com/tinkerologie/unraid-api/issues/132)).
+- Optional Docker Pause and Unpause buttons, disabled by default, with state-aware Pause/Resume dashboard controls and a Paused filter in Docker and unified card editors ([#380](https://github.com/tinkerologie/ha-unraid/issues/380)).
+
+- Align all eight dashboard cards and editors with Home Assistant theme and design tokens, readable light/dark/custom-theme colours, keyboard and screen-reader semantics, 40px/48px touch targets, reduced motion, and responsive RTL layouts. Keep Sections heights content-driven and show only relevant editor fields ([#370](https://github.com/tinkerologie/ha-unraid/issues/370)).
+
+- Discover hardware temperature entities when valid readings first arrive after setup, retaining entity identities through missing and restored readings, including prolonged telemetry gaps ([#203](https://github.com/tinkerologie/ha-unraid/issues/203)).
+- Docker and VM cards show actual workload names, support optional YAML label overrides, and retain full-name tooltips. VM cards now offer running/stopped filters; both card types support a persisted default filter through the visual editor ([#370](https://github.com/tinkerologie/ha-unraid/issues/370)).
+
+### Fixed
+
+- Show paused Docker containers separately from running and stopped containers, including counts, sorting and status labels. Refresh state when unpausing succeeds but Stop fails ([#380](https://github.com/tinkerologie/ha-unraid/issues/380)).
+
+- Correct dashboard RAM subtitles to use native used-memory readings, populate array capacities from current attributes, and join suffixed disk metrics into one row per physical or boot device. Exclude aggregate parity rows and network interfaces owned by other integrations or servers, and respect Home Assistant traffic display units and formatting ([#378](https://github.com/tinkerologie/ha-unraid/issues/378)).
+
+- Normalize Docker aggregate CPU and memory percentages to 0–100% of host capacity: use logical CPU threads for CPU and actual container bytes divided by host RAM for memory. Require complete readings, preserve zero, and keep entity IDs unchanged. Automations using the previous aggregate percentage scales may need threshold adjustments ([#202](https://github.com/tinkerologie/ha-unraid/issues/202)).
+- Compute Docker total memory used from actual running-container byte readings instead of percentages multiplied by host RAM; exclude stopped or stale containers and retain unknown when readings are missing. Document the five existing host/Docker summary sensors. ZFS ARC metrics remain dependent on upstream API support ([#202](https://github.com/tinkerologie/ha-unraid/issues/202)).
+
+- Restore hardware temperature metrics on Unraid API 4.37.6 and later using standby-aware collection, while keeping older or unknown API versions on polling that omits temperature queries to avoid waking disks ([#369](https://github.com/tinkerologie/ha-unraid/issues/369), [#203](https://github.com/tinkerologie/ha-unraid/issues/203), [#211](https://github.com/tinkerologie/ha-unraid/issues/211)). Polling intervals are unchanged. Reload the integration after upgrading the server API to discover temperature entities.
+
+### Changed
+
+- Keep Docker container switches on while paused; Stop unpauses before stopping. Disable dashboard Restart while paused ([#380](https://github.com/tinkerologie/ha-unraid/issues/380)).
+
+- Require unraid-api 1.14.0, including native Docker restart support with an older-API fallback. Expose optional VM UUID attributes and include redacted VM UUIDs in diagnostics without changing entity identities.
+- Update the development lockfile to Pillow 13.0.0 to clear the dependency audit's decoder security advisories.
+
+### Known limitations
+
+- ZFS ARC metrics ([#202](https://github.com/tinkerologie/ha-unraid/issues/202)), host reboot/shutdown ([#176](https://github.com/tinkerologie/ha-unraid/issues/176)), and VM hibernation ([#284](https://github.com/tinkerologie/ha-unraid/issues/284)) require additional official Unraid GraphQL API support. These issues remain open.
+- Target image versions and genuine Docker release changelogs ([#258](https://github.com/tinkerologie/ha-unraid/issues/258)) also require upstream metadata. Cached image details and general project links are available in this release; the issue remains open.
+
+## [2026.10.4] - 2026-10-18
+
+### Fixed
+
+- **WebSocket errors logged every few minutes on quiet servers** ([tinkerologie/unraid-api#118](https://github.com/tinkerologie/unraid-api/issues/118)): subscriptions that see no events for 5 minutes (notifications, UPS, array and container stats on an idle server) logged `Unexpected error in ... WebSocket` with a `TimeoutError` traceback each time they timed out and reconnected. unraid-api 1.13.2 raises its own `UnraidTimeoutError` for these idle timeouts, which the integration already treats as a normal reconnect, so they are now logged at debug level only. Entity data was never affected.
+
+### Changed
+
+- **unraid-api bumped to 1.13.2**: also closes the WebSocket when a subscription handshake fails ([tinkerologie/unraid-api#119](https://github.com/tinkerologie/unraid-api/issues/119)).
 
 ## [2026.10.3.1] - 2026-10-17
 

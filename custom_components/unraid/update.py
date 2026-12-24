@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import logging
+import re
 from typing import TYPE_CHECKING, Any, Final
+from urllib.parse import quote
 
 from homeassistant.components.update import UpdateEntity, UpdateEntityFeature
 from homeassistant.exceptions import HomeAssistantError
@@ -12,16 +14,22 @@ from unraid_api.exceptions import UnraidAPIError
 from unraid_api.models import DockerContainer
 
 from .const import (
-    CONF_ENABLE_CONTAINER_UPDATES,
-    DEFAULT_ENABLE_CONTAINER_UPDATES,
+    DOCKER_UPDATE_NO_UPDATE,
+    DOCKER_UPDATE_NOTE_LINKS,
+    DOCKER_UPDATE_NOTES,
+    DOCKER_UPDATE_SUMMARY,
+    DOCKER_UPDATE_SUMMARY_NO_LINK,
+    DOCKER_UPDATE_UNAVAILABLE,
+    DOCKER_UPDATE_UNKNOWN,
     DOMAIN,
 )
 from .coordinator import (
     UnraidSystemCoordinator,
+    find_container,
 )
+from .docker_entities import DockerEntityKind, validated_http_url
 from .entity import (
     UnraidBaseEntity,
-    async_add_dynamic_resource_entities,
 )
 
 if TYPE_CHECKING:
@@ -78,13 +86,32 @@ def _parse_image_tag(image: str | None) -> str | None:
     return _DEFAULT_IMAGE_TAG
 
 
+def _markdown_code(value: str) -> str:
+    """Keep API strings inside a single Markdown code span."""
+    value = value.replace("\r", " ").replace("\n", " ")
+    delimiter = "`" * (
+        max((len(m[0]) for m in re.finditer(r"`+", value)), default=0) + 1
+    )
+    return f"{delimiter} {value} {delimiter}"
+
+
+def _release_note_url(value: str | None) -> str | None:
+    """Accept web links and encode Markdown delimiters from template metadata."""
+    cleaned = validated_http_url(value)
+    if cleaned is None:
+        return None
+    return quote(cleaned, safe=":/?#[]@!$&'*+,;=%")
+
+
 class DockerContainerUpdateEntity(
     UnraidBaseEntity[UnraidSystemCoordinator], UpdateEntity
 ):
     """Represents a Docker container update entity."""
 
     _attr_translation_key = "docker_container_update"
-    _attr_supported_features = UpdateEntityFeature.INSTALL
+    _attr_supported_features = (
+        UpdateEntityFeature.INSTALL | UpdateEntityFeature.RELEASE_NOTES
+    )
 
     def __init__(
         self,
@@ -108,7 +135,7 @@ class DockerContainerUpdateEntity(
             coordinator=coordinator,
             server_uuid=server_uuid,
             server_name=server_name,
-            resource_id=f"container_update_{self._container_name}",
+            resource_id=DockerEntityKind.UPDATE.resource_id(self._container_name),
             name=None,
             server_info=server_info,
         )
@@ -130,8 +157,7 @@ class DockerContainerUpdateEntity(
         if data is self._cache_data:
             return self._cached_container
 
-        container_map = {c.name.lstrip("/"): c for c in data.containers}
-        self._cached_container = container_map.get(self._container_name)
+        self._cached_container = find_container(data, self._container_name)
         self._cache_data = data
 
         # Update stored ID if it changed (happens after container update/recreate)
@@ -154,24 +180,23 @@ class DockerContainerUpdateEntity(
             return None
         return _parse_image_tag(container.image)
 
+    def _get_update_status(self) -> bool | None:
+        """Return the effective status for this container."""
+        data: UnraidSystemData | None = self.coordinator.data
+        container = self._get_container()
+        if data is None or container is None:
+            return None
+        return data.container_update_available(container)
+
     @property
     def latest_version(self) -> str | None:
-        """
-        Return the latest available version.
-
-        The Unraid GraphQL API only reports whether an update is available via
-        a boolean flag — it does not provide the target version number. When an
-        update is available a descriptive marker is returned so Home Assistant
-        shows the update; otherwise ``installed_version`` is returned so no
-        update is shown.
-        """
-        container = self._get_container()
-        if container is None:
-            return None
-
-        if container.isUpdateAvailable:
+        """Return an update marker, the installed version, or an unknown version."""
+        status = self._get_update_status()
+        if status is True:
             return _VERSION_UPDATE_AVAILABLE
-        return _parse_image_tag(container.image)
+        if status is False:
+            return self.installed_version
+        return None
 
     @property
     def release_url(self) -> str | None:
@@ -186,12 +211,11 @@ class DockerContainerUpdateEntity(
         container = self._get_container()
         if container is None:
             return None
-        return (
-            container.projectUrl
-            or container.registryUrl
-            or container.supportUrl
-            or None
-        )
+        for attribute, _label in DOCKER_UPDATE_NOTE_LINKS:
+            url = _release_note_url(getattr(container, attribute))
+            if url:
+                return url
+        return None
 
     @property
     def release_summary(self) -> str | None:
@@ -202,22 +226,47 @@ class DockerContainerUpdateEntity(
         when an update is available, pointing the user to the release URL (when
         present) for upstream changes.
         """
-        container = self._get_container()
-        if container is None or not container.isUpdateAvailable:
+        if self._get_update_status() is not True:
             return None
         return (
-            "A new image is available for this container. The Unraid API does "
-            "not provide detailed release notes; use the link to view "
-            "the project's changes."
+            DOCKER_UPDATE_SUMMARY if self.release_url else DOCKER_UPDATE_SUMMARY_NO_LINK
         )
+
+    async def async_release_notes(self) -> str | None:
+        """Return honest update information from the cached container only."""
+        container = self._get_container()
+        if container is None:
+            return None
+        update_available = self._get_update_status()
+        status = (
+            _VERSION_UPDATE_AVAILABLE
+            if update_available is True
+            else DOCKER_UPDATE_NO_UPDATE
+            if update_available is False
+            else DOCKER_UPDATE_UNKNOWN
+        )
+        notes = [
+            DOCKER_UPDATE_NOTES.format(
+                image=_markdown_code(container.image or DOCKER_UPDATE_UNAVAILABLE),
+                tag=_markdown_code(
+                    _parse_image_tag(container.image) or DOCKER_UPDATE_UNAVAILABLE
+                ),
+                status=status,
+            )
+        ]
+        for attribute, label in DOCKER_UPDATE_NOTE_LINKS:
+            url = _release_note_url(getattr(container, attribute))
+            if url:
+                notes.append(f"- [{label}](<{url}>)")
+        return "\n".join(notes).rstrip()
 
     @property
     def entity_picture(self) -> str | None:
-        """Return the container icon URL as the entity picture."""
+        """Return the validated container icon URL as the entity picture."""
         container = self._get_container()
-        if container is not None and container.iconUrl:
-            return container.iconUrl
-        return None
+        if container is None:
+            return None
+        return validated_http_url(container.iconUrl)
 
     @property
     def in_progress(self) -> bool:
@@ -226,11 +275,9 @@ class DockerContainerUpdateEntity(
 
     def _resolve_container_id(self) -> str:
         """Resolve the current container ID by name lookup."""
-        data: UnraidSystemData | None = self.coordinator.data
-        if data is not None:
-            for container in data.containers:
-                if container.name.lstrip("/") == self._container_name:
-                    return container.id
+        container = find_container(self.coordinator.data, self._container_name)
+        if container is not None:
+            return container.id
         return self._container_id
 
     async def async_install(
@@ -282,17 +329,15 @@ async def async_setup_entry(
     """Set up update entities."""
     _LOGGER.debug("Setting up Unraid update platform")
 
+    runtime_data = entry.runtime_data
+    system_coordinator = runtime_data.system_coordinator
+
     # Allow users to opt out of per-container update entities. The options flow
     # reloads the entry on change, so toggling this re-runs platform setup.
-    if not entry.options.get(
-        CONF_ENABLE_CONTAINER_UPDATES, DEFAULT_ENABLE_CONTAINER_UPDATES
-    ):
+    if not system_coordinator.docker_entities.updates_enabled:
         _LOGGER.debug("Container update sensors disabled via options")
         async_add_entities([])
         return
-
-    runtime_data = entry.runtime_data
-    system_coordinator = runtime_data.system_coordinator
     server_info = runtime_data.server_info
 
     server_uuid = server_info.get("uuid", "unknown")
@@ -312,13 +357,10 @@ async def async_setup_entry(
     # Containers created after setup get update entities on the next
     # coordinator refresh — no integration reload needed.
     entry.async_on_unload(
-        async_add_dynamic_resource_entities(
+        system_coordinator.docker_entities.async_register_platform(
             coordinator=system_coordinator,
+            platform="update",
             async_add_entities=async_add_entities,
-            get_resources=lambda: (
-                system_coordinator.data.containers if system_coordinator.data else []
-            ),
-            get_key=lambda container: container.name.lstrip("/"),
             create_entities=lambda container: [
                 DockerContainerUpdateEntity(
                     system_coordinator,

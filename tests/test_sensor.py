@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from homeassistant.components.sensor import SensorDeviceClass, SensorStateClass
 from homeassistant.const import UnitOfInformation
+from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity import EntityCategory
 from unraid_api.models import (
     ArrayCapacity,
@@ -46,6 +47,7 @@ from custom_components.unraid.coordinator import (
     UnraidStorageCoordinator,
     UnraidSystemCoordinator,
 )
+from custom_components.unraid.docker_entities import DockerEntityLifecycle
 from custom_components.unraid.sensor import (
     ActiveNotificationsSensor,
     ApiVersionSensor,
@@ -63,6 +65,7 @@ from custom_components.unraid.sensor import (
     DiskTemperatureSensor,
     DiskUsageSensor,
     DockerTotalCpuSensor,
+    DockerTotalMemoryBytesSensor,
     DockerTotalMemoryPercentSensor,
     InstalledPluginsSensor,
     LastParityCheckDateSensor,
@@ -112,6 +115,7 @@ from custom_components.unraid.sensor import (
     format_bytes,
     parse_docker_mem_usage,
 )
+from custom_components.unraid.vm_entities import VmEntityLifecycle
 from tests.conftest import make_infra_data, make_storage_data, make_system_data
 
 # =============================================================================
@@ -185,8 +189,16 @@ def test_unraidsensorentity_base_sensor_entity_properties() -> None:
     assert entity.unique_id == "test-uuid_test-resource"
     assert entity.name == "Test Sensor"
     assert entity.device_info is not None
-    assert entity.device_info["identifiers"] == {(DOMAIN, "test-uuid")}
-    assert entity.device_info["name"] == "test-server"
+    assert entity.device_info == DeviceInfo(
+        identifiers={(DOMAIN, "test-uuid")},
+        name="test-server",
+        manufacturer=None,
+        model=None,
+        serial_number=None,
+        sw_version=None,
+        hw_version=None,
+        configuration_url=None,
+    )
 
 
 def test_unraidsensorentity_sensor_availability_from_coordinator() -> None:
@@ -3606,6 +3618,8 @@ async def test_asyncsetupentry_creates_system_sensors(hass) -> None:
     from custom_components.unraid.sensor import async_setup_entry
 
     system_coordinator = MagicMock(spec=UnraidSystemCoordinator)
+    system_coordinator.docker_entities = DockerEntityLifecycle()
+    system_coordinator.vm_entities = VmEntityLifecycle()
     system_coordinator.data = make_system_data()
 
     storage_coordinator = MagicMock(spec=UnraidStorageCoordinator)
@@ -3650,7 +3664,7 @@ async def test_asyncsetupentry_creates_system_sensors(hass) -> None:
 async def test_asyncsetupentry_removes_non_monitorable_network_entities(hass) -> None:
     """Setup removes registry entries for filtered-out network interfaces."""
     from homeassistant.helpers import entity_registry as er
-    from pytest_homeassistant_custom_component.common import MockConfigEntry
+    from pytest_homeassistant.common import MockConfigEntry
 
     from custom_components.unraid import UnraidRuntimeData
     from custom_components.unraid.sensor import async_setup_entry
@@ -3677,6 +3691,8 @@ async def test_asyncsetupentry_removes_non_monitorable_network_entities(hass) ->
     )
 
     system_coordinator = MagicMock(spec=UnraidSystemCoordinator)
+    system_coordinator.docker_entities = DockerEntityLifecycle()
+    system_coordinator.vm_entities = VmEntityLifecycle()
     system_coordinator.data = make_system_data()
     storage_coordinator = MagicMock(spec=UnraidStorageCoordinator)
     storage_coordinator.data = make_storage_data()
@@ -3700,6 +3716,48 @@ async def test_asyncsetupentry_removes_non_monitorable_network_entities(hass) ->
 
 
 @pytest.mark.asyncio
+async def test_setup_creates_docker_statistics_sensors(hass) -> None:
+    """Setup creates aggregate and per-container statistics sensors."""
+    from pytest_homeassistant.common import MockConfigEntry
+
+    from custom_components.unraid import UnraidRuntimeData
+    from custom_components.unraid.sensor import async_setup_entry
+
+    entry = MockConfigEntry(domain="unraid", data={"host": "192.168.1.100"})
+    entry.add_to_hass(hass)
+    system = MagicMock(spec=UnraidSystemCoordinator)
+    system.docker_entities = DockerEntityLifecycle()
+    system.vm_entities = VmEntityLifecycle()
+    system.data = make_system_data(
+        containers=[DockerContainer(id="c1", name="media_cpu_memory", state="RUNNING")]
+    )
+    storage = MagicMock(spec=UnraidStorageCoordinator)
+    storage.data = make_storage_data()
+    entry.runtime_data = UnraidRuntimeData(
+        api_client=MagicMock(),
+        system_coordinator=system,
+        storage_coordinator=storage,
+        infra_coordinator=MagicMock(),
+        server_info={"uuid": "placeholder_uuid_tower_name", "name": "tower"},
+        websocket_manager=MagicMock(),
+    )
+    entities = []
+    await async_setup_entry(hass, entry, entities.extend)
+
+    statistics_classes = {
+        DockerTotalCpuSensor,
+        DockerTotalMemoryPercentSensor,
+        DockerTotalMemoryBytesSensor,
+        ContainerCpuSensor,
+        ContainerMemoryUsageSensor,
+        ContainerMemoryPercentSensor,
+        ContainerMemoryUsedSensor,
+        ContainerMemoryLimitSensor,
+    }
+    assert statistics_classes <= {type(entity) for entity in entities}
+
+
+@pytest.mark.asyncio
 async def test_asyncsetupentry_creates_ups_sensors(hass) -> None:
     """Test setup creates UPS sensors when UPS devices exist."""
     from custom_components.unraid import UnraidRuntimeData
@@ -3714,6 +3772,8 @@ async def test_asyncsetupentry_creates_ups_sensors(hass) -> None:
     )
 
     system_coordinator = MagicMock(spec=UnraidSystemCoordinator)
+    system_coordinator.docker_entities = DockerEntityLifecycle()
+    system_coordinator.vm_entities = VmEntityLifecycle()
     system_coordinator.data = make_system_data(ups_devices=[ups])
 
     storage_coordinator = MagicMock(spec=UnraidStorageCoordinator)
@@ -3754,6 +3814,8 @@ async def test_asyncsetupentry_creates_disk_sensors(hass) -> None:
     disk = ArrayDisk(id="disk:1", name="Disk 1", status="DISK_OK", temp=45)
 
     system_coordinator = MagicMock(spec=UnraidSystemCoordinator)
+    system_coordinator.docker_entities = DockerEntityLifecycle()
+    system_coordinator.vm_entities = VmEntityLifecycle()
     system_coordinator.data = make_system_data()
 
     storage_coordinator = MagicMock(spec=UnraidStorageCoordinator)
@@ -3790,6 +3852,8 @@ async def test_asyncsetupentry_no_storage_data(hass) -> None:
     from custom_components.unraid.sensor import async_setup_entry
 
     system_coordinator = MagicMock(spec=UnraidSystemCoordinator)
+    system_coordinator.docker_entities = DockerEntityLifecycle()
+    system_coordinator.vm_entities = VmEntityLifecycle()
     system_coordinator.data = make_system_data()
 
     storage_coordinator = MagicMock(spec=UnraidStorageCoordinator)
@@ -3828,6 +3892,8 @@ async def test_asyncsetupentry_creates_share_sensors(hass) -> None:
     share = Share(id="share:1", name="appdata", size=1000, used=500, free=500)
 
     system_coordinator = MagicMock(spec=UnraidSystemCoordinator)
+    system_coordinator.docker_entities = DockerEntityLifecycle()
+    system_coordinator.vm_entities = VmEntityLifecycle()
     system_coordinator.data = make_system_data()
 
     storage_coordinator = MagicMock(spec=UnraidStorageCoordinator)
@@ -3865,6 +3931,8 @@ async def test_asyncsetupentry_creates_cache_disk_sensors(hass) -> None:
     cache_disk = ArrayDisk(id="cache:1", name="Cache", type="CACHE", temp=38)
 
     system_coordinator = MagicMock(spec=UnraidSystemCoordinator)
+    system_coordinator.docker_entities = DockerEntityLifecycle()
+    system_coordinator.vm_entities = VmEntityLifecycle()
     system_coordinator.data = make_system_data()
 
     storage_coordinator = MagicMock(spec=UnraidStorageCoordinator)
@@ -3913,6 +3981,8 @@ async def test_asyncsetupentry_no_ups_sensors_when_no_ups(hass) -> None:
     from custom_components.unraid.sensor import async_setup_entry
 
     system_coordinator = MagicMock(spec=UnraidSystemCoordinator)
+    system_coordinator.docker_entities = DockerEntityLifecycle()
+    system_coordinator.vm_entities = VmEntityLifecycle()
     system_coordinator.data = make_system_data(ups_devices=[])
 
     storage_coordinator = MagicMock(spec=UnraidStorageCoordinator)
@@ -3959,6 +4029,8 @@ async def test_asyncsetupentry_uses_ups_capacity_from_options(hass) -> None:
     )
 
     system_coordinator = MagicMock(spec=UnraidSystemCoordinator)
+    system_coordinator.docker_entities = DockerEntityLifecycle()
+    system_coordinator.vm_entities = VmEntityLifecycle()
     system_coordinator.data = make_system_data(ups_devices=[ups])
 
     storage_coordinator = MagicMock(spec=UnraidStorageCoordinator)
@@ -4002,6 +4074,8 @@ async def test_asyncsetupentry_creates_parity_disk_temperature_sensors(hass) -> 
     )
 
     system_coordinator = MagicMock(spec=UnraidSystemCoordinator)
+    system_coordinator.docker_entities = DockerEntityLifecycle()
+    system_coordinator.vm_entities = VmEntityLifecycle()
     system_coordinator.data = make_system_data()
 
     storage_coordinator = MagicMock(spec=UnraidStorageCoordinator)
@@ -5416,7 +5490,7 @@ def test_parity_elapsed_sensor_none_parity() -> None:
 
 
 def test_parity_elapsed_sensor_none_elapsed() -> None:
-    """Test ParityElapsedSensor returns 0 when elapsed is None (no check running)."""
+    """Test ParityElapsedSensor returns None when elapsed is None."""
     coordinator = MagicMock(spec=UnraidStorageCoordinator)
     coordinator.data = make_storage_data(parity_status=ParityCheck(running=False))
     sensor = ParityElapsedSensor(
@@ -5424,7 +5498,7 @@ def test_parity_elapsed_sensor_none_elapsed() -> None:
         server_uuid="test-uuid",
         server_name="tower",
     )
-    assert sensor.native_value == 0
+    assert sensor.native_value is None
 
 
 # =============================================================================
@@ -5475,7 +5549,7 @@ def test_parity_estimated_sensor_none_data() -> None:
 
 
 def test_parity_estimated_sensor_none_estimated() -> None:
-    """Test ParityEstimatedSensor returns 0 when estimated is None."""
+    """Test ParityEstimatedSensor returns None when estimated is None."""
     coordinator = MagicMock(spec=UnraidStorageCoordinator)
     coordinator.data = make_storage_data(parity_status=ParityCheck(running=False))
     sensor = ParityEstimatedSensor(
@@ -5483,7 +5557,7 @@ def test_parity_estimated_sensor_none_estimated() -> None:
         server_uuid="test-uuid",
         server_name="tower",
     )
-    assert sensor.native_value == 0
+    assert sensor.native_value is None
 
 
 # =============================================================================
@@ -5935,9 +6009,12 @@ def test_docker_total_cpu_sensor_init() -> None:
 
 
 def test_docker_total_cpu_sensor_value() -> None:
-    """Test DockerTotalCpuSensor sums container CPU usage."""
-    coordinator = MagicMock(spec=UnraidSystemCoordinator)
-    coordinator.data = None  # No coordinator data — use all stats as fallback
+    """Normalize Docker's per-core CPU sum by logical, not physical, CPUs."""
+    coordinator = _stats_coordinator(
+        [_make_docker_container(name, name) for name in ("c1", "c2", "c3")]
+    )
+    coordinator.data.info.cpu_threads = 12
+    coordinator.data.info.cpu_cores = 6
     ws = _make_ws_manager(
         stats={
             "c1": {"id": "c1", "cpuPercent": 25.5},
@@ -5945,45 +6022,28 @@ def test_docker_total_cpu_sensor_value() -> None:
             "c3": {"id": "c3", "cpuPercent": 5.0},
         }
     )
-    sensor = DockerTotalCpuSensor(
-        coordinator=coordinator,
-        server_uuid="test-uuid",
-        server_name="tower",
-        ws_manager=ws,
-    )
-    assert sensor.native_value == 40.8
+    assert DockerTotalCpuSensor(coordinator, "u", "t", ws).native_value == 3.4
 
 
 def test_docker_total_cpu_sensor_empty_stats() -> None:
-    """Test DockerTotalCpuSensor returns None when no stats."""
-    coordinator = MagicMock(spec=UnraidSystemCoordinator)
+    """An empty statistics snapshot leaves Docker CPU unknown."""
+    coordinator = _stats_coordinator([_make_docker_container("plex", "c1")])
     ws = _make_ws_manager()
-    sensor = DockerTotalCpuSensor(
-        coordinator=coordinator,
-        server_uuid="test-uuid",
-        server_name="tower",
-        ws_manager=ws,
-    )
-    assert sensor.native_value is None
+    assert DockerTotalCpuSensor(coordinator, "u", "t", ws).native_value is None
 
 
 def test_docker_total_cpu_sensor_some_none() -> None:
-    """Test DockerTotalCpuSensor skips containers with None cpuPercent."""
-    coordinator = MagicMock(spec=UnraidSystemCoordinator)
-    coordinator.data = None
+    """A missing CPU value keeps the total unknown instead of reporting a partial."""
+    coordinator = _stats_coordinator(
+        [_make_docker_container(name, name) for name in ("c1", "c2")]
+    )
     ws = _make_ws_manager(
         stats={
             "c1": {"id": "c1", "cpuPercent": 10.0},
             "c2": {"id": "c2", "cpuPercent": None},
         }
     )
-    sensor = DockerTotalCpuSensor(
-        coordinator=coordinator,
-        server_uuid="test-uuid",
-        server_name="tower",
-        ws_manager=ws,
-    )
-    assert sensor.native_value == 10.0
+    assert DockerTotalCpuSensor(coordinator, "u", "t", ws).native_value is None
 
 
 def test_docker_total_cpu_sensor_extra_attributes() -> None:
@@ -6023,68 +6083,48 @@ def test_docker_total_memory_percent_sensor_init() -> None:
 
 
 def test_docker_total_memory_percent_sensor_value() -> None:
-    """Percent is summed used bytes over system RAM, not summed memPercent."""
-    coordinator = _stats_coordinator(None)
-    coordinator.data = SimpleNamespace(
-        containers=[
-            _make_docker_container("plex", "c1"),
-            _make_docker_container("nodered", "c2"),
-        ],
-        metrics=SimpleNamespace(memory_total=4 * 1024**3),
+    """Use actual bytes divided by host RAM, ignoring per-container percentages."""
+    coordinator = _stats_coordinator(
+        [_make_docker_container(name, name) for name in ("c1", "c2", "c3")]
     )
+    coordinator.data.metrics.memory_total = 4 * 1024**3
     ws = _make_ws_manager(
         stats={
-            # memPercent is relative to each container's own limit, so a
-            # capped container can report a high value for little memory.
-            "c1": {"id": "c1", "memPercent": 2.5, "memUsage": "1GiB / 40GiB"},
-            "c2": {"id": "c2", "memPercent": 100.0, "memUsage": "1GiB / 1GiB"},
+            "c1": {"id": "c1", "memPercent": 90.0, "memUsage": "256MiB / 1GiB"},
+            "c2": {"id": "c2", "memPercent": 50.0, "memUsage": "512MiB / 2GiB"},
+            "c3": {"id": "c3", "memPercent": 25.0, "memUsage": "256MiB / 8GiB"},
         }
     )
-    sensor = DockerTotalMemoryPercentSensor(
-        coordinator=coordinator,
-        server_uuid="test-uuid",
-        server_name="tower",
-        ws_manager=ws,
+    assert (
+        DockerTotalMemoryPercentSensor(coordinator, "u", "t", ws).native_value == 25.0
     )
-    assert sensor.native_value == 50.0
 
 
 def test_docker_total_memory_percent_sensor_empty_stats() -> None:
-    """Test DockerTotalMemoryPercentSensor returns None when no stats."""
-    coordinator = _stats_coordinator([])
-    coordinator.data.metrics.memory_total = 1000
-    ws = _make_ws_manager()
-    sensor = DockerTotalMemoryPercentSensor(
-        coordinator=coordinator,
-        server_uuid="test-uuid",
-        server_name="tower",
-        ws_manager=ws,
-    )
-    assert sensor.native_value is None
-
-
-def test_docker_total_memory_percent_sensor_without_memory_total() -> None:
-    """No system memory info means no percentage."""
+    """An empty snapshot leaves Docker memory percentage unknown."""
     coordinator = _stats_coordinator([_make_docker_container("plex", "c1")])
-    ws = _make_ws_manager(stats={"c1": {"id": "c1", "memUsage": "1GiB / 2GiB"}})
-    sensor = DockerTotalMemoryPercentSensor(coordinator, "test-uuid", "tower", ws)
-    assert sensor.native_value is None
+    coordinator.data.metrics.memory_total = 1024**3
+    ws = _make_ws_manager()
+    assert (
+        DockerTotalMemoryPercentSensor(coordinator, "u", "t", ws).native_value is None
+    )
 
 
 def test_docker_total_memory_percent_sensor_some_none() -> None:
-    """Containers without a parseable memUsage are skipped."""
+    """Missing per-container percentages do not affect a complete byte-based total."""
     coordinator = _stats_coordinator(
-        [_make_docker_container("plex", "c1"), _make_docker_container("x", "c2")]
+        [_make_docker_container(name, name) for name in ("c1", "c2")]
     )
-    coordinator.data.metrics.memory_total = 1000
+    coordinator.data.metrics.memory_total = 2 * 1024**3
     ws = _make_ws_manager(
         stats={
-            "c1": {"id": "c1", "memUsage": "100B / 1000B"},
-            "c2": {"id": "c2", "memUsage": None},
+            "c1": {"id": "c1", "memPercent": 12.0, "memUsage": "128MiB / 1GiB"},
+            "c2": {"id": "c2", "memPercent": None, "memUsage": "128MiB / 8GiB"},
         }
     )
-    sensor = DockerTotalMemoryPercentSensor(coordinator, "test-uuid", "tower", ws)
-    assert sensor.native_value == 10.0
+    assert (
+        DockerTotalMemoryPercentSensor(coordinator, "u", "t", ws).native_value == 12.5
+    )
 
 
 def test_docker_total_memory_percent_sensor_extra_attributes() -> None:
@@ -6824,6 +6864,7 @@ def _stats_coordinator(containers: list[Any] | None) -> MagicMock:
     else:
         coordinator.data = SimpleNamespace(
             containers=containers,
+            info=SimpleNamespace(cpu_threads=1, cpu_cores=1),
             metrics=SimpleNamespace(memory_total=None),
         )
     return coordinator
@@ -7016,57 +7057,122 @@ def test_docker_total_cpu_excludes_stopped_containers() -> None:
 
 
 def test_docker_total_memory_percent_filters_stale_ids() -> None:
-    """Aggregate memory % excludes stats for removed containers."""
-    coordinator = _stats_coordinator([_make_docker_container("plex", "live")])
-    coordinator.data.metrics.memory_total = 1000
+    """The host memory share excludes removed/stopped container byte readings."""
+    coordinator = _stats_coordinator(
+        [
+            _make_docker_container("plex", "live"),
+            _make_docker_container("backup", "stopped", state="EXITED"),
+        ]
+    )
+    coordinator.data.metrics.memory_total = 2 * 1024**3
     ws = _make_ws_manager(
         stats={
-            "live": {"id": "live", "memUsage": "50B / 1000B"},
-            "stale": {"id": "stale", "memUsage": "500B / 1000B"},
-        },
+            "live": {"id": "live", "memPercent": 5.0, "memUsage": "128MiB / 1GiB"},
+            "stopped": {"id": "stopped", "memUsage": "1GiB / 2GiB"},
+            "stale": {"id": "stale", "memPercent": 50.0, "memUsage": "1GiB / 2GiB"},
+        }
     )
-    sensor = DockerTotalMemoryPercentSensor(coordinator, "test-uuid", "tower", ws)
-
-    assert sensor.native_value == 5.0
+    sensor = DockerTotalMemoryPercentSensor(coordinator, "u", "t", ws)
+    assert sensor.native_value == 6.25
     assert sensor.extra_state_attributes == {"container_count": 1}
 
 
-def test_docker_total_memory_bytes_sums_used_bytes() -> None:
-    """Total memory bytes sums each running container's used bytes."""
+def test_docker_total_memory_bytes_uses_actual_usage() -> None:
+    """Sum running usage despite different limits; exclude stopped/stale stats."""
     from custom_components.unraid.sensor import DockerTotalMemoryBytesSensor
 
     coordinator = _stats_coordinator(
         [
             _make_docker_container("plex", "live"),
-            _make_docker_container("nodered", "capped"),
+            _make_docker_container("media", "second"),
+            _make_docker_container("backup", "stopped", state="EXITED"),
         ]
     )
+    coordinator.data.metrics.memory_total = 4 * 1024**3
     ws = _make_ws_manager(
         stats={
-            "live": {"id": "live", "memPercent": 1.0, "memUsage": "1GiB / 62GiB"},
-            "capped": {
-                "id": "capped",
+            "live": {"id": "live", "memPercent": 25.0, "memUsage": "256MiB / 1GiB"},
+            "second": {
+                "id": "second",
                 "memPercent": 50.0,
-                "memUsage": "256MiB / 512MiB",
+                "memUsage": "512MiB / 16GiB",
             },
-            "stale": {"id": "stale", "memPercent": 50.0, "memUsage": "4GiB / 8GiB"},
-        },
+            "stopped": {"id": "stopped", "memPercent": 99.0, "memUsage": "4GiB / 8GiB"},
+            "stale": {"id": "stale", "memPercent": 90.0, "memUsage": "8GiB / 16GiB"},
+        }
     )
     sensor = DockerTotalMemoryBytesSensor(coordinator, "test-uuid", "tower", ws)
-
-    assert sensor.native_value == 1024**3 + 256 * 1024**2
+    assert sensor.native_value == 768 * 1024**2
     assert sensor.extra_state_attributes == {"container_count": 2}
+    assert (
+        DockerTotalMemoryPercentSensor(
+            coordinator, "test-uuid", "tower", ws
+        ).native_value
+        == 18.75
+    )
 
 
-def test_docker_total_memory_bytes_none_without_mem_usage() -> None:
-    """No memUsage strings means no byte total."""
+def test_docker_total_memory_bytes_without_host_memory() -> None:
+    """Container byte usage does not depend on host RAM or memory percentages."""
     from custom_components.unraid.sensor import DockerTotalMemoryBytesSensor
 
-    coordinator = _stats_coordinator([_make_docker_container("plex", "c")])
-    ws = _make_ws_manager(stats={"c": {"id": "c", "memPercent": 10.0}})
+    coordinator = _stats_coordinator([_make_docker_container("plex", "live")])
+    ws = _make_ws_manager(stats={"live": {"id": "live", "memUsage": "128MiB / 1GiB"}})
     sensor = DockerTotalMemoryBytesSensor(coordinator, "test-uuid", "tower", ws)
+    assert sensor.native_value == 128 * 1024**2
 
-    assert sensor.native_value is None
+
+@pytest.mark.parametrize("usage", [None, "", "invalid"])
+def test_docker_total_memory_bytes_missing_usage(usage) -> None:
+    """Missing readings remain unknown rather than presenting a false zero."""
+    from custom_components.unraid.sensor import DockerTotalMemoryBytesSensor
+
+    coordinator = _stats_coordinator([_make_docker_container("plex", "live")])
+    ws = _make_ws_manager(stats={"live": {"id": "live", "memUsage": usage}})
+    assert DockerTotalMemoryBytesSensor(coordinator, "u", "t", ws).native_value is None
+
+
+@pytest.mark.parametrize("usage", [None, "invalid", "absent"])
+def test_docker_total_memory_bytes_rejects_partial_usage(usage) -> None:
+    """A total must include every running container, rather than a partial sum."""
+    from custom_components.unraid.sensor import DockerTotalMemoryBytesSensor
+
+    coordinator = _stats_coordinator(
+        [
+            _make_docker_container("plex", "live"),
+            _make_docker_container("media", "second"),
+        ]
+    )
+    stats = {"live": {"id": "live", "memUsage": "128MiB / 1GiB"}}
+    if usage != "absent":
+        stats["second"] = {"id": "second", "memUsage": usage}
+    ws = _make_ws_manager(stats=stats)
+    assert DockerTotalMemoryBytesSensor(coordinator, "u", "t", ws).native_value is None
+
+
+def test_docker_total_memory_bytes_all_stopped() -> None:
+    """Lingering stats of stopped containers do not contribute to either total."""
+    from custom_components.unraid.sensor import DockerTotalMemoryBytesSensor
+
+    coordinator = _stats_coordinator(
+        [_make_docker_container("plex", "old", state="EXITED")]
+    )
+    ws = _make_ws_manager(
+        stats={"old": {"id": "old", "memUsage": "1GiB / 2GiB", "memPercent": 50.0}}
+    )
+    assert DockerTotalMemoryBytesSensor(coordinator, "u", "t", ws).native_value is None
+    assert (
+        DockerTotalMemoryPercentSensor(coordinator, "u", "t", ws).native_value is None
+    )
+
+
+def test_docker_total_memory_bytes_valid_zero() -> None:
+    """A reported zero is distinct from a missing usage value."""
+    from custom_components.unraid.sensor import DockerTotalMemoryBytesSensor
+
+    coordinator = _stats_coordinator([_make_docker_container("plex", "live")])
+    ws = _make_ws_manager(stats={"live": {"id": "live", "memUsage": "0B / 1GiB"}})
+    assert DockerTotalMemoryBytesSensor(coordinator, "u", "t", ws).native_value == 0
 
 
 # =============================================================================
@@ -7217,6 +7323,33 @@ def test_disk_temperature_sensor_threshold_attributes() -> None:
     attrs = sensor.extra_state_attributes
     assert attrs["warning_temp"] == 50
     assert attrs["critical_temp"] == 60
+
+
+def test_disk_temperature_sensor_drive_type_attributes() -> None:
+    """Rotational and transport are exposed on DiskTemperatureSensor when present."""
+    ssd = ArrayDisk(
+        id="cache1",
+        name="ssd",
+        temp=50,
+        isSpinning=True,
+        rotational=False,
+        transport="nvme",
+    )
+    coordinator = MagicMock(spec=UnraidStorageCoordinator)
+    coordinator.last_update_success = True
+    coordinator.data = make_storage_data(caches=[ssd])
+    sensor = DiskTemperatureSensor(coordinator, "test-uuid", "tower", ssd)
+
+    attrs = sensor.extra_state_attributes
+    assert attrs["rotational"] is False
+    assert attrs["transport"] == "nvme"
+
+    minimal = ArrayDisk(id="disk2", name="disk2", temp=35, isSpinning=True)
+    coordinator.data = make_storage_data(disks=[minimal])
+    minimal_sensor = DiskTemperatureSensor(coordinator, "test-uuid", "tower", minimal)
+    minimal_attrs = minimal_sensor.extra_state_attributes
+    assert "rotational" not in minimal_attrs
+    assert "transport" not in minimal_attrs
 
 
 def test_disk_usage_percent_fallback_from_fs_free() -> None:
@@ -7747,9 +7880,10 @@ def test_vm_status_sensor_states(raw_state: str, expected_state: str) -> None:
     assert sensor.native_value == expected_state
 
 
-def test_vm_status_sensor_attributes() -> None:
+@pytest.mark.parametrize("uuid", [None, "", "vm-uuid-123"])
+def test_vm_status_sensor_attributes(uuid) -> None:
     """Test VirtualMachineStatusSensor extra state attributes."""
-    vm = VmDomain(id="vm:1", name="Ubuntu", state="RUNNING")
+    vm = VmDomain(id="vm:1", name="Ubuntu", state="RUNNING", uuid=uuid)
 
     coordinator = MagicMock(spec=UnraidSystemCoordinator)
     coordinator.data = make_system_data(vms=[vm])
@@ -7765,6 +7899,9 @@ def test_vm_status_sensor_attributes() -> None:
     attrs = sensor.extra_state_attributes
     assert attrs["vm_id"] == "vm:1"
     assert attrs["raw_state"] == "RUNNING"
+    assert ("uuid" in attrs) is bool(uuid)
+    assert attrs.get("uuid") == (uuid or None)
+    assert sensor.unique_id == "test-uuid_vm_status_Ubuntu"
 
 
 def test_vm_status_sensor_none_state_or_missing_vm() -> None:
@@ -7836,6 +7973,8 @@ async def test_async_setup_entry_registers_vm_and_container_ram_sensors(
     container = _make_docker_container("plex", "c1")
 
     system_coordinator = MagicMock(spec=UnraidSystemCoordinator)
+    system_coordinator.docker_entities = DockerEntityLifecycle()
+    system_coordinator.vm_entities = VmEntityLifecycle()
     system_coordinator.data = make_system_data(vms=[vm], containers=[container])
 
     storage_coordinator = MagicMock(spec=UnraidStorageCoordinator)
@@ -8154,3 +8293,185 @@ def test_create_disk_sensors_parity_only_no_usage() -> None:
     assert len([s for s in sensors if type(s).__name__ == "DiskUsageSensor"]) == 0
     assert len([s for s in sensors if type(s).__name__ == "DiskTemperatureSensor"]) == 1
     assert len([s for s in sensors if type(s).__name__ == "DiskErrorCountSensor"]) == 1
+
+
+def test_docker_total_memory_bytes_without_coordinator_data() -> None:
+    """Unknown running inventory prevents totals from counting stale stats."""
+    from custom_components.unraid.sensor import DockerTotalMemoryBytesSensor
+
+    coordinator = _stats_coordinator(None)
+    ws = _make_ws_manager(stats={"live": {"id": "live", "memUsage": "1GiB / 2GiB"}})
+    assert DockerTotalMemoryBytesSensor(coordinator, "u", "t", ws).native_value is None
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [(0.0, 0.0), (100.0, 8.33), (225.5, 18.79), (1200.0, 100.0), (2400.0, 100.0)],
+)
+def test_docker_total_cpu_host_percentage_bounds(raw, expected) -> None:
+    """Host CPU percentages normalize by logical CPUs and stay within 0-100."""
+    coordinator = _stats_coordinator([_make_docker_container("plex", "c1")])
+    coordinator.data.info.cpu_threads = 12
+    coordinator.data.info.cpu_cores = 6
+    ws = _make_ws_manager(stats={"c1": {"id": "c1", "cpuPercent": raw}})
+    assert DockerTotalCpuSensor(coordinator, "u", "t", ws).native_value == expected
+
+
+@pytest.mark.parametrize("threads", [None, 0, -1, float("nan"), float("inf")])
+def test_docker_total_cpu_unknown_logical_cpu_count(threads) -> None:
+    """Physical cores are not a substitute for a missing logical CPU count."""
+    coordinator = _stats_coordinator([_make_docker_container("plex", "c1")])
+    coordinator.data.info.cpu_threads = threads
+    coordinator.data.info.cpu_cores = 6
+    ws = _make_ws_manager(stats={"c1": {"id": "c1", "cpuPercent": 225.5}})
+    assert DockerTotalCpuSensor(coordinator, "u", "t", ws).native_value is None
+
+
+@pytest.mark.parametrize("raw", [-1.0, float("nan"), float("inf")])
+def test_docker_total_cpu_invalid_reading(raw) -> None:
+    """Invalid readings do not become a plausible host percentage."""
+    coordinator = _stats_coordinator([_make_docker_container("plex", "c1")])
+    ws = _make_ws_manager(stats={"c1": {"id": "c1", "cpuPercent": raw}})
+    assert DockerTotalCpuSensor(coordinator, "u", "t", ws).native_value is None
+
+
+def test_docker_total_cpu_overflowing_sum() -> None:
+    """Reject an overflowing sum even when each individual float is finite."""
+    coordinator = _stats_coordinator(
+        [_make_docker_container(name, name) for name in ("c1", "c2")]
+    )
+    ws = _make_ws_manager(
+        stats={name: {"id": name, "cpuPercent": 1e308} for name in ("c1", "c2")}
+    )
+    assert DockerTotalCpuSensor(coordinator, "u", "t", ws).native_value is None
+
+
+@pytest.mark.parametrize(
+    "sensor_class", [DockerTotalCpuSensor, DockerTotalMemoryPercentSensor]
+)
+def test_docker_percentages_without_coordinator_data(sensor_class) -> None:
+    """Host-normalized percentages require host data, not only stream readings."""
+    coordinator = _stats_coordinator(None)
+    ws = _make_ws_manager(
+        stats={"c1": {"id": "c1", "cpuPercent": 10.0, "memUsage": "128MiB / 1GiB"}}
+    )
+    assert sensor_class(coordinator, "u", "t", ws).native_value is None
+
+
+@pytest.mark.parametrize(
+    "sensor_class", [DockerTotalCpuSensor, DockerTotalMemoryPercentSensor]
+)
+def test_docker_percentages_reject_partial_snapshot(sensor_class) -> None:
+    """One missing running-container sample prevents reporting a partial total."""
+    coordinator = _stats_coordinator(
+        [_make_docker_container(name, name) for name in ("c1", "c2")]
+    )
+    coordinator.data.metrics.memory_total = 1024**3
+    ws = _make_ws_manager(
+        stats={"c1": {"id": "c1", "cpuPercent": 10.0, "memUsage": "128MiB / 1GiB"}}
+    )
+    assert sensor_class(coordinator, "u", "t", ws).native_value is None
+
+
+@pytest.mark.parametrize("total", [None, 0, -1, float("nan"), float("inf")])
+def test_docker_memory_percentage_unknown_host_memory(total) -> None:
+    """A missing/invalid host RAM denominator cannot yield a percentage."""
+    coordinator = _stats_coordinator([_make_docker_container("plex", "c1")])
+    coordinator.data.metrics.memory_total = total
+    ws = _make_ws_manager(stats={"c1": {"id": "c1", "memUsage": "128MiB / 1GiB"}})
+    assert (
+        DockerTotalMemoryPercentSensor(coordinator, "u", "t", ws).native_value is None
+    )
+
+
+@pytest.mark.parametrize(
+    ("usage", "expected"),
+    [("0B / 1GiB", 0.0), ("256MiB / 1GiB", 25.0), ("2GiB / 4GiB", 100.0)],
+)
+def test_docker_memory_percentage_host_bounds(usage, expected) -> None:
+    """A valid zero stays zero and an inconsistent snapshot stays bounded."""
+    coordinator = _stats_coordinator([_make_docker_container("plex", "c1")])
+    coordinator.data.metrics.memory_total = 1024**3
+    ws = _make_ws_manager(stats={"c1": {"id": "c1", "memUsage": usage}})
+    assert (
+        DockerTotalMemoryPercentSensor(coordinator, "u", "t", ws).native_value
+        == expected
+    )
+
+
+@pytest.mark.parametrize("usage", [None, "invalid", "NaNMiB / 1GiB"])
+def test_docker_memory_percentage_unknown_usage(usage) -> None:
+    """Invalid usage does not turn into zero or a per-limit percentage."""
+    coordinator = _stats_coordinator([_make_docker_container("plex", "c1")])
+    coordinator.data.metrics.memory_total = 1024**3
+    ws = _make_ws_manager(
+        stats={"c1": {"id": "c1", "memPercent": 50.0, "memUsage": usage}}
+    )
+    assert (
+        DockerTotalMemoryPercentSensor(coordinator, "u", "t", ws).native_value is None
+    )
+
+
+@pytest.mark.parametrize(
+    "sensor_class", [DockerTotalMemoryBytesSensor, DockerTotalMemoryPercentSensor]
+)
+@pytest.mark.parametrize("used", ["9" * 400 + "MiB", "1" + "0" * 307 + "PiB"])
+def test_docker_memory_aggregates_overflowing_usage(sensor_class, used) -> None:
+    """Overflow in the unchanged shared parser leaves aggregate usage unknown."""
+    coordinator = _stats_coordinator([_make_docker_container("plex", "c1")])
+    coordinator.data.metrics.memory_total = 1024**3
+    ws = _make_ws_manager(stats={"c1": {"id": "c1", "memUsage": used + " / 1GiB"}})
+    assert sensor_class(coordinator, "u", "t", ws).native_value is None
+
+
+@pytest.mark.parametrize(
+    ("sensor_class", "expected"),
+    [
+        (DockerTotalMemoryBytesSensor, 256 * 1024**2),
+        (DockerTotalMemoryPercentSensor, 25.0),
+    ],
+)
+def test_docker_memory_aggregates_ignore_invalid_limit(sensor_class, expected) -> None:
+    """Only used bytes matter when deriving host memory usage."""
+    coordinator = _stats_coordinator([_make_docker_container("plex", "c1")])
+    coordinator.data.metrics.memory_total = 1024**3
+    ws = _make_ws_manager(stats={"c1": {"id": "c1", "memUsage": "256MiB / invalid"}})
+    assert sensor_class(coordinator, "u", "t", ws).native_value == expected
+
+
+@pytest.mark.parametrize(
+    "sensor_class",
+    [
+        DockerTotalCpuSensor,
+        DockerTotalMemoryPercentSensor,
+        DockerTotalMemoryBytesSensor,
+    ],
+)
+@pytest.mark.parametrize("scenario", ["empty", "stopped", "no_data"])
+def test_docker_aggregate_data_boundaries(sensor_class, scenario) -> None:
+    """All aggregates preserve unknown for empty, all-stopped or absent host data."""
+    containers = [
+        _make_docker_container(
+            "plex", "c1", state="EXITED" if scenario == "stopped" else "RUNNING"
+        )
+    ]
+    coordinator = _stats_coordinator(None if scenario == "no_data" else containers)
+    if coordinator.data is not None:
+        coordinator.data.metrics.memory_total = 1024**3
+    stats = (
+        {}
+        if scenario == "empty"
+        else {"c1": {"id": "c1", "cpuPercent": 50.0, "memUsage": "256MiB / 1GiB"}}
+    )
+    ws = _make_ws_manager(stats=stats)
+    assert sensor_class(coordinator, "u", "t", ws).native_value is None
+
+
+def test_docker_cpu_normalization_with_typed_host_data() -> None:
+    """The real ServerInfo model distinguishes physical cores from logical CPUs."""
+    coordinator = MagicMock(spec=UnraidSystemCoordinator)
+    coordinator.data = make_system_data(
+        cpu_cores=8, cpu_threads=16, containers=[_make_docker_container("plex", "c1")]
+    )
+    ws = _make_ws_manager(stats={"c1": {"id": "c1", "cpuPercent": 400.0}})
+    assert DockerTotalCpuSensor(coordinator, "u", "t", ws).native_value == 25.0

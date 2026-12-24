@@ -1,15 +1,14 @@
 # Gemini Instructions — ha-unraid
 
-> Read **[`AGENTS.md`](AGENTS.md)** for comprehensive project documentation.
+> Read **[`AGENTS.md`](AGENTS.md)** for project documentation.
 > This file is a thin wrapper for Google Gemini / Gemini Code Assist agents.
 
 ## ⚠️ Critical Rule: Never Bypass `unraid-api`
 
 All communication with the Unraid server **must** go through the
 [`unraid-api`](https://github.com/tinkerologie/unraid-api) library
-(`UnraidClient`). Never add direct GraphQL/HTTP/websocket/SSH I/O, and never
-re-implement or work around the library to land a fix faster — this keeps the
-integration compliant with Home Assistant best practice.
+(`UnraidClient`). Do not add direct GraphQL, HTTP, WebSocket, or SSH I/O.
+Do not reimplement or bypass the library.
 
 If a fix needs something `unraid-api` does not expose, **STOP**: do not work
 around it here. Open an issue on **https://github.com/tinkerologie/unraid-api**
@@ -18,9 +17,9 @@ Rule: Never Bypass `unraid-api`".
 
 ## Quick Reference
 
-- **Domain**: `unraid` | **Prefix**: `Unraid` | **Python**: 3.14.2+ | **HA**: 2026.9.0+ (target 2026.10 practice) | **Dep**: `unraid-api>=1.13.1`
+- **Domain**: `unraid` | **Prefix**: `Unraid` | **Python**: 3.14.2+ | **HA**: 2026.9.0+ (target 2026.10 practice) | **Dep**: `unraid-api>=1.16.0`
 - **Platforms**: `sensor`, `binary_sensor`, `switch`, `button`, `event`, `update`
-- **Server identity**: `{server_uuid}` is always `entry.runtime_data.server_info["uuid"]` (resolved in `__init__.py`; hostname-qualified for placeholder SMBIOS UUIDs). Never key registries on `ServerInfo.uuid`.
+- **Server identity**: `{server_uuid}` is always `entry.runtime_data.server_info["uuid"]` (set in `__init__.py`). For a placeholder SMBIOS UUID, the resolved identity includes the hostname. Never key registries on `ServerInfo.uuid`.
 - **Deprecated HA APIs**: see `AGENTS.md` → "Home Assistant API Currency (2026.10+)" before touching registries, device info, config flows or units
 - **Code**: `custom_components/unraid/` | **Tests**: `tests/`
 - **Lint**: `./script/lint` | **Test**: `./script/test` | **Check**: `./script/check`
@@ -37,7 +36,6 @@ When editing specific file types, consult the relevant instruction file in `.git
 | `coordinator.py` / `websocket.py` / `cleanup.py`    | [`coordinator.instructions.md`](.github/instructions/coordinator.instructions.md)               |
 | `config_flow.py`                                    | [`config_flow.instructions.md`](.github/instructions/config_flow.instructions.md)               |
 | `diagnostics.py`                                    | [`diagnostics.instructions.md`](.github/instructions/diagnostics.instructions.md)               |
-| `repairs.py`                                        | [`repairs.instructions.md`](.github/instructions/repairs.instructions.md)                       |
 | `tests/**/*.py`                                     | [`tests.instructions.md`](.github/instructions/tests.instructions.md)                           |
 | `strings.json`, `translations/`                     | [`translations.instructions.md`](.github/instructions/translations.instructions.md)             |
 | `icons.json`                                        | [`json.instructions.md`](.github/instructions/json.instructions.md)                             |

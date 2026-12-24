@@ -75,7 +75,14 @@ def is_placeholder_uuid(uuid: str | None) -> bool:
 CONF_IGNORE_SSL: Final = "ignore_ssl"
 CONF_UPS_CAPACITY_VA: Final = "ups_capacity_va"
 CONF_UPS_NOMINAL_POWER: Final = "ups_nominal_power"
+CONF_ENABLE_DOCKER_MONITORING: Final = "enable_docker_monitoring"
 CONF_ENABLE_CONTAINER_UPDATES: Final = "enable_container_updates"
+CONF_ENABLE_VM_MONITORING: Final = "enable_vm_monitoring"
+CONF_ENABLE_UPS_MONITORING: Final = "enable_ups_monitoring"
+CONF_ENABLE_NETWORK_MONITORING: Final = "enable_network_monitoring"
+CONF_ENABLE_SYSTEM_TEMPERATURE_MONITORING: Final = (
+    "enable_system_temperature_monitoring"
+)
 
 # =============================================================================
 # Default Values
@@ -83,7 +90,46 @@ CONF_ENABLE_CONTAINER_UPDATES: Final = "enable_container_updates"
 DEFAULT_PORT: Final = 80  # HTTP port for Unraid GraphQL API
 DEFAULT_UPS_CAPACITY_VA: Final = 0  # 0 = informational only
 DEFAULT_UPS_NOMINAL_POWER: Final = 0  # 0 = disabled, user must set for UPS Power sensor
-DEFAULT_ENABLE_CONTAINER_UPDATES: Final = True  # create container update entities
+# Each monitoring option below, when off, also stops its queries (ADR 0006).
+# Query Docker containers and statistics, create Docker entities.
+DEFAULT_ENABLE_DOCKER_MONITORING: Final = True
+# Query container update statuses, create container update entities.
+DEFAULT_ENABLE_CONTAINER_UPDATES: Final = True
+# Query VMs, create per-VM entities.
+DEFAULT_ENABLE_VM_MONITORING: Final = True
+# Query UPS devices, create UPS entities.
+DEFAULT_ENABLE_UPS_MONITORING: Final = True
+# Query per-interface network metrics and details, create per-interface entities.
+DEFAULT_ENABLE_NETWORK_MONITORING: Final = True
+# Query system temperature sensors (standby-safe APIs only), create their entities.
+DEFAULT_ENABLE_SYSTEM_TEMPERATURE_MONITORING: Final = True
+
+# Docker update dialog text uses only cached, currently installed image metadata.
+DOCKER_UPDATE_SUMMARY: Final = (
+    "A new image is available for this container. The Unraid API does "
+    "not provide detailed release notes; use the link for more information."
+)
+DOCKER_UPDATE_SUMMARY_NO_LINK: Final = (
+    "A new image is available for this container. The Unraid API does "
+    "not provide detailed release notes."
+)
+DOCKER_UPDATE_NOTES: Final = (
+    "**Image:** {image}\n\n"
+    "**Installed tag:** {tag}\n\n"
+    "**Update status:** {status}\n\n"
+    "The Unraid API does not supply a target version or a changelog. "
+    "The installed image tag may be mutable. Available links provide general "
+    "project information.\n"
+)
+DOCKER_UPDATE_NOTE_LINKS: Final = (
+    ("projectUrl", "Project"),
+    ("registryUrl", "Registry"),
+    ("supportUrl", "Support"),
+)
+DOCKER_UPDATE_NO_UPDATE: Final = "No update reported"
+DOCKER_UPDATE_UNKNOWN: Final = "Unknown"
+DOCKER_UPDATE_UNAVAILABLE: Final = "Unavailable"
+DOCKER_UPDATE_STATUS_UNKNOWN: Final = "UNKNOWN"
 
 # =============================================================================
 # Polling Intervals (fixed per HA Core guidelines - not user-configurable)
@@ -98,6 +144,12 @@ INFRA_POLL_INTERVAL: Final = 900  # seconds (15 minutes) - services, registratio
 # spikes on the server. Container control actions still refresh on demand via
 # UnraidSystemCoordinator.async_request_docker_refresh().
 DOCKER_POLL_INTERVAL: Final = 60  # seconds - Docker container list
+# On a server with no UPS daemon (for example apcupsd off, NUT used instead),
+# each upsDevices query fails and the Unraid API logs an error with a stack
+# trace. After this number of consecutive failures with no UPS seen yet, the
+# UPS query runs every UPS_BACKOFF_INTERVAL instead of on each system poll.
+UPS_BACKOFF_FAILURE_THRESHOLD: Final = 3
+UPS_BACKOFF_INTERVAL: Final = INFRA_POLL_INTERVAL  # seconds - UPS retry cadence
 
 # =============================================================================
 # WebSocket Subscription Constants
@@ -112,12 +164,31 @@ WS_REFRESH_DEBOUNCE_SECONDS: Final = 10  # seconds
 # much silence means the subscription stalled without erroring. Doubles on each
 # consecutive stall up to WS_MAX_RETRY_DELAY, and resets when stats arrive.
 WS_CONTAINER_STATS_STALL_TIMEOUT: Final = 120  # seconds
-
+# Minimum LRU capacity for cached container stats entries to prevent unbounded
+# memory growth as containers are recreated with new IDs over long uptimes.
+WS_MAX_CONTAINER_STATS_ENTRIES: Final = 500
 
 # =============================================================================
 # Repair Issue IDs
 # =============================================================================
-REPAIR_AUTH_FAILED: Final = "auth_failed"
+# Authentication failures are reported by Home Assistant's own reauth issue.
+# These IDs only find issues raised before #420 (the shared one before #394)
+# so they can be deleted.
+LEGACY_REPAIR_AUTH_FAILED: Final = "auth_failed"
+
+
+def legacy_auth_failed_issue_id(entry_id: str) -> str:
+    """Return the ID of a config entry's pre-#420 authentication repair issue."""
+    return f"{LEGACY_REPAIR_AUTH_FAILED}_{entry_id}"
+
+
+LEGACY_REPAIR_DOCKER_STATS_STALLED: Final = "docker_stats_stalled"
+
+
+def docker_stats_stalled_issue_id(entry_id: str) -> str:
+    """Return the ID of a config entry's retired Docker statistics repair issue."""
+    return f"{LEGACY_REPAIR_DOCKER_STATS_STALLED}_{entry_id}"
+
 
 # =============================================================================
 # Network Interface Filters

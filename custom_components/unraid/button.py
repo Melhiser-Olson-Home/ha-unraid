@@ -7,22 +7,28 @@ from typing import TYPE_CHECKING, Any
 
 from homeassistant.components.button import ButtonEntity
 from homeassistant.const import EntityCategory
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from unraid_api.exceptions import UnraidAPIError
 
-from .const import DOMAIN
+from .const import CONTAINER_STATE_PAUSED, CONTAINER_STATE_RUNNING, DOMAIN
 from .coordinator import (
     UnraidStorageCoordinator,
     UnraidSystemCoordinator,
 )
+from .docker_entities import DockerEntityKind
 from .entity import (
     UnraidBaseEntity,
     UnraidCoordinator,
     async_add_dynamic_resource_entities,
     deduplicate_disks,
 )
+from .monitoring import (
+    CHECK_CONTAINER_UPDATES_RESOURCE_ID,
+    UPDATE_ALL_CONTAINERS_RESOURCE_ID,
+)
+from .vm_entities import VmEntityKind
 
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
@@ -53,7 +59,7 @@ class UnraidButtonEntity[CoordinatorT: DataUpdateCoordinator[Any] = UnraidCoordi
         server_uuid: str,
         server_name: str,
         resource_id: str,
-        name: str,
+        name: str | None,
         server_info: dict | None = None,
     ) -> None:
         """Initialize button entity."""
@@ -214,15 +220,17 @@ class ParityCheckResumeButton(UnraidButtonEntity[UnraidStorageCoordinator]):
 # =============================================================================
 
 
-class DockerContainerButtonBase(UnraidButtonEntity[UnraidSystemCoordinator]):
+class DockerContainerRestartButton(UnraidButtonEntity[UnraidSystemCoordinator]):
     """
-    Base class for per-container buttons.
+    Button to restart a Docker container.
 
-    Container IDs change when a container is recreated, so the unique ID uses
-    the container name and the current ID is resolved at press time.
+    Delegates to unraid-api, which uses the native restart mutation when
+    supported and falls back to stop + start on older APIs.
+
     Disabled by default - users can enable per-container as needed.
     """
 
+    _attr_translation_key = "docker_container_restart"
     _attr_entity_category = EntityCategory.CONFIG
     _attr_entity_registry_enabled_default = False
 
@@ -232,19 +240,18 @@ class DockerContainerButtonBase(UnraidButtonEntity[UnraidSystemCoordinator]):
         server_uuid: str,
         server_name: str,
         container: DockerContainer,
-        action: str,
-        name: str,
         server_info: dict | None = None,
     ) -> None:
-        """Initialize a per-container button."""
+        """Initialize Docker container restart button."""
+        # Container IDs are ephemeral - use NAME for stable unique_id
         self._container_name = container.name.lstrip("/")
         self._container_id = container.id
         super().__init__(
             coordinator=coordinator,
             server_uuid=server_uuid,
             server_name=server_name,
-            resource_id=f"container_{action}_{self._container_name}",
-            name=f"{name} {self._container_name}",
+            resource_id=DockerEntityKind.RESTART.resource_id(self._container_name),
+            name=f"Restart Container {self._container_name}",
             server_info=server_info,
         )
         self._attr_translation_placeholders = {"name": self._container_name}
@@ -257,36 +264,6 @@ class DockerContainerButtonBase(UnraidButtonEntity[UnraidSystemCoordinator]):
                 if container.name.lstrip("/") == self._container_name:
                     return container.id
         return self._container_id
-
-
-class DockerContainerRestartButton(DockerContainerButtonBase):
-    """
-    Button to restart a Docker container.
-
-    Performs a stop + start sequence since Unraid's GraphQL API
-    does not have a native restart mutation.
-    """
-
-    _attr_translation_key = "docker_container_restart"
-
-    def __init__(
-        self,
-        coordinator: UnraidSystemCoordinator,
-        server_uuid: str,
-        server_name: str,
-        container: DockerContainer,
-        server_info: dict | None = None,
-    ) -> None:
-        """Initialize Docker container restart button."""
-        super().__init__(
-            coordinator,
-            server_uuid,
-            server_name,
-            container,
-            "restart",
-            "Restart Container",
-            server_info,
-        )
 
     async def async_press(self) -> None:
         """Handle button press to restart container."""
@@ -315,94 +292,103 @@ class DockerContainerRestartButton(DockerContainerButtonBase):
             ) from err
 
 
-class DockerContainerPauseButton(DockerContainerButtonBase):
-    """Button to pause (freeze) a running Docker container."""
+class _DockerContainerPauseControlButton(UnraidButtonEntity[UnraidSystemCoordinator]):
+    """Share name-based identity and state validation for Docker pause controls."""
+
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_entity_registry_enabled_default = False
+    _action = "pause"
+    _required_state = CONTAINER_STATE_RUNNING
+
+    def __init__(
+        self,
+        coordinator: UnraidSystemCoordinator,
+        server_uuid: str,
+        server_name: str,
+        container: DockerContainer,
+        server_info: dict | None = None,
+    ) -> None:
+        """Initialize an optional, translated container action."""
+        self._container_name = container.name.lstrip("/")
+        super().__init__(
+            coordinator=coordinator,
+            server_uuid=server_uuid,
+            server_name=server_name,
+            resource_id=DockerEntityKind[self._action.upper()].resource_id(
+                self._container_name
+            ),
+            name=None,
+            server_info=server_info,
+        )
+        self._attr_translation_placeholders = {"name": self._container_name}
+
+    def _get_available_container(self) -> DockerContainer | None:
+        """Resolve current identity only when fresh container data permits control."""
+        data = self.coordinator.data
+        if (
+            not super().available
+            or data is None
+            or not self.coordinator.optional_query_status.get("containers", False)
+        ):
+            return None
+        return next(
+            (
+                container
+                for container in data.containers
+                if container.name.lstrip("/") == self._container_name
+                and (container.state or "").upper() == self._required_state.upper()
+            ),
+            None,
+        )
+
+    @property
+    def available(self) -> bool:
+        """Expose only actions valid for the currently reported lifecycle state."""
+        return self._get_available_container() is not None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, str]:
+        """Identify the workload independently of translated or renamed entity IDs."""
+        return {"container_name": self._container_name}
+
+    async def async_press(self) -> None:
+        """Control the current container and refresh after a successful action."""
+        container = self._get_available_container()
+        if container is None:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="container_action_unavailable",
+                translation_placeholders={"name": self._container_name},
+            )
+        try:
+            if self._action == "pause":
+                await self.coordinator.async_pause_container(container.id)
+            else:
+                await self.coordinator.async_unpause_container(container.id)
+        except UnraidAPIError as err:
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key=f"container_{self._action}_failed",
+                translation_placeholders={
+                    "name": self._container_name,
+                    "error": str(err),
+                },
+            ) from err
+        await self.coordinator.async_request_docker_refresh()
+
+
+class DockerContainerPauseButton(_DockerContainerPauseControlButton):
+    """Pause a running container without stopping it."""
 
     _attr_translation_key = "docker_container_pause"
 
-    def __init__(
-        self,
-        coordinator: UnraidSystemCoordinator,
-        server_uuid: str,
-        server_name: str,
-        container: DockerContainer,
-        server_info: dict | None = None,
-    ) -> None:
-        """Initialize Docker container pause button."""
-        super().__init__(
-            coordinator,
-            server_uuid,
-            server_name,
-            container,
-            "pause",
-            "Pause Container",
-            server_info,
-        )
 
-    async def async_press(self) -> None:
-        """Handle button press to pause container."""
-        try:
-            await self.coordinator.async_pause_container(self._resolve_container_id())
-            _LOGGER.debug("Paused Docker container '%s'", self._container_name)
-        except UnraidAPIError as err:
-            _LOGGER.error(
-                "Failed to pause Docker container '%s': %s", self._container_name, err
-            )
-            raise HomeAssistantError(
-                translation_domain=DOMAIN,
-                translation_key="container_pause_failed",
-                translation_placeholders={
-                    "name": self._container_name,
-                    "error": str(err),
-                },
-            ) from err
-        await self.coordinator.async_request_docker_refresh()
-
-
-class DockerContainerUnpauseButton(DockerContainerButtonBase):
-    """Button to unpause a paused Docker container."""
+class DockerContainerUnpauseButton(_DockerContainerPauseControlButton):
+    """Resume a paused container."""
 
     _attr_translation_key = "docker_container_unpause"
-
-    def __init__(
-        self,
-        coordinator: UnraidSystemCoordinator,
-        server_uuid: str,
-        server_name: str,
-        container: DockerContainer,
-        server_info: dict | None = None,
-    ) -> None:
-        """Initialize Docker container unpause button."""
-        super().__init__(
-            coordinator,
-            server_uuid,
-            server_name,
-            container,
-            "unpause",
-            "Unpause Container",
-            server_info,
-        )
-
-    async def async_press(self) -> None:
-        """Handle button press to unpause container."""
-        try:
-            await self.coordinator.async_unpause_container(self._resolve_container_id())
-            _LOGGER.debug("Unpaused Docker container '%s'", self._container_name)
-        except UnraidAPIError as err:
-            _LOGGER.error(
-                "Failed to unpause Docker container '%s': %s",
-                self._container_name,
-                err,
-            )
-            raise HomeAssistantError(
-                translation_domain=DOMAIN,
-                translation_key="container_unpause_failed",
-                translation_placeholders={
-                    "name": self._container_name,
-                    "error": str(err),
-                },
-            ) from err
-        await self.coordinator.async_request_docker_refresh()
+    _action = "unpause"
+    _required_state = CONTAINER_STATE_PAUSED
 
 
 class UpdateAllContainersButton(UnraidButtonEntity[UnraidSystemCoordinator]):
@@ -431,7 +417,7 @@ class UpdateAllContainersButton(UnraidButtonEntity[UnraidSystemCoordinator]):
             coordinator=coordinator,
             server_uuid=server_uuid,
             server_name=server_name,
-            resource_id="update_all_containers",
+            resource_id=UPDATE_ALL_CONTAINERS_RESOURCE_ID,
             name="Update All Containers",
             server_info=server_info,
         )
@@ -485,7 +471,7 @@ class CheckContainerUpdatesButton(UnraidButtonEntity[UnraidSystemCoordinator]):
             coordinator=coordinator,
             server_uuid=server_uuid,
             server_name=server_name,
-            resource_id="check_container_updates",
+            resource_id=CHECK_CONTAINER_UPDATES_RESOURCE_ID,
             name="Check Container Updates",
             server_info=server_info,
         )
@@ -534,7 +520,7 @@ class VMButtonBase(UnraidButtonEntity[UnraidSystemCoordinator]):
         server_uuid: str,
         server_name: str,
         vm: VmDomain,
-        action: str,
+        kind: VmEntityKind,
         server_info: dict | None = None,
     ) -> None:
         """
@@ -545,17 +531,18 @@ class VMButtonBase(UnraidButtonEntity[UnraidSystemCoordinator]):
             server_uuid: Server UUID for unique_id
             server_name: Server name for device info
             vm: VM model from coordinator data
-            action: Action identifier (e.g., "force_stop", "reboot")
+            kind: VM button kind
             server_info: Optional server info dict for device registration
 
         """
         self._vm_name = vm.name
         self._vm_id = vm.id
+        action = kind.name.lower()
         super().__init__(
             coordinator=coordinator,
             server_uuid=server_uuid,
             server_name=server_name,
-            resource_id=f"vm_{action}_{self._vm_name}",
+            resource_id=kind.resource_id(self._vm_name),
             name=f"{action.replace('_', ' ').title()} VM {vm.name}",
             server_info=server_info,
         )
@@ -577,7 +564,12 @@ class VMForceStopButton(VMButtonBase):
     ) -> None:
         """Initialize VM force stop button."""
         super().__init__(
-            coordinator, server_uuid, server_name, vm, "force_stop", server_info
+            coordinator,
+            server_uuid,
+            server_name,
+            vm,
+            VmEntityKind.FORCE_STOP,
+            server_info,
         )
 
     async def async_press(self) -> None:
@@ -612,7 +604,7 @@ class VMRebootButton(VMButtonBase):
     ) -> None:
         """Initialize VM reboot button."""
         super().__init__(
-            coordinator, server_uuid, server_name, vm, "reboot", server_info
+            coordinator, server_uuid, server_name, vm, VmEntityKind.REBOOT, server_info
         )
 
     async def async_press(self) -> None:
@@ -647,7 +639,7 @@ class VMPauseButton(VMButtonBase):
     ) -> None:
         """Initialize VM pause button."""
         super().__init__(
-            coordinator, server_uuid, server_name, vm, "pause", server_info
+            coordinator, server_uuid, server_name, vm, VmEntityKind.PAUSE, server_info
         )
 
     async def async_press(self) -> None:
@@ -682,7 +674,7 @@ class VMResumeButton(VMButtonBase):
     ) -> None:
         """Initialize VM resume button."""
         super().__init__(
-            coordinator, server_uuid, server_name, vm, "resume", server_info
+            coordinator, server_uuid, server_name, vm, VmEntityKind.RESUME, server_info
         )
 
     async def async_press(self) -> None:
@@ -717,7 +709,7 @@ class VMResetButton(VMButtonBase):
     ) -> None:
         """Initialize VM reset button."""
         super().__init__(
-            coordinator, server_uuid, server_name, vm, "reset", server_info
+            coordinator, server_uuid, server_name, vm, VmEntityKind.RESET, server_info
         )
 
     async def async_press(self) -> None:
@@ -999,21 +991,22 @@ async def async_setup_entry(
         )
     )
 
-    # Server-wide Docker update actions, created unconditionally — gating on
-    # the initial container snapshot would leave them permanently missing
-    # when the integration starts while no containers exist. They require
-    # Unraid API 4.35+; pressing them on older servers raises a translated
-    # error.
-    entities.append(
-        CheckContainerUpdatesButton(
-            system_coordinator, server_uuid, server_name, server_info
+    # Server-wide Docker update actions, created whenever Docker monitoring
+    # and container updates are on — gating on the initial container snapshot
+    # would leave them permanently missing when the integration starts while
+    # no containers exist. They require Unraid API 4.35+; pressing them on
+    # older servers raises a translated error.
+    if system_coordinator.docker_entities.updates_enabled:
+        entities.append(
+            CheckContainerUpdatesButton(
+                system_coordinator, server_uuid, server_name, server_info
+            )
         )
-    )
-    entities.append(
-        UpdateAllContainersButton(
-            system_coordinator, server_uuid, server_name, server_info
+        entities.append(
+            UpdateAllContainersButton(
+                system_coordinator, server_uuid, server_name, server_info
+            )
         )
-    )
 
     _LOGGER.debug("Adding %d button entities", len(entities))
     async_add_entities(entities)
@@ -1023,41 +1016,36 @@ async def async_setup_entry(
     # ==========================================================================
     # Containers and VMs created after setup get their buttons on the next
     # coordinator refresh — no integration reload needed.
-    # Container restart/pause/unpause buttons: users enable per-container as needed.
+    # Container restart buttons: users enable per-container as needed.
     entry.async_on_unload(
-        async_add_dynamic_resource_entities(
+        system_coordinator.docker_entities.async_register_platform(
             coordinator=system_coordinator,
+            platform="button",
             async_add_entities=async_add_entities,
-            get_resources=lambda: (
-                system_coordinator.data.containers if system_coordinator.data else []
-            ),
-            get_key=lambda container: container.name.lstrip("/"),
             create_entities=lambda container: [
-                button_cls(
+                DockerContainerRestartButton(
                     system_coordinator,
                     server_uuid,
                     server_name,
                     container,
                     server_info,
-                )
-                for button_cls in (
-                    DockerContainerRestartButton,
-                    DockerContainerPauseButton,
-                    DockerContainerUnpauseButton,
-                )
+                ),
+                DockerContainerPauseButton(
+                    system_coordinator, server_uuid, server_name, container, server_info
+                ),
+                DockerContainerUnpauseButton(
+                    system_coordinator, server_uuid, server_name, container, server_info
+                ),
             ],
         )
     )
     # VM control buttons provide actions not available through the VM switch:
     # force stop, reboot, pause/resume, and hard reset.
     entry.async_on_unload(
-        async_add_dynamic_resource_entities(
+        system_coordinator.vm_entities.async_register_platform(
             coordinator=system_coordinator,
+            platform="button",
             async_add_entities=async_add_entities,
-            get_resources=lambda: (
-                system_coordinator.data.vms if system_coordinator.data else []
-            ),
-            get_key=lambda vm: vm.name,
             create_entities=lambda vm: [
                 VMForceStopButton(
                     system_coordinator, server_uuid, server_name, vm, server_info

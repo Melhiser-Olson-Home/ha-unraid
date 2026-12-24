@@ -5,8 +5,9 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any
 
+# Keep the platform re-export for HA 2026.9, before the const module split.
 from homeassistant.components.binary_sensor import (
-    BinarySensorDeviceClass,
+    BinarySensorDeviceClass,  # pyright: ignore[reportPrivateImportUsage]
     BinarySensorEntity,
 )
 from homeassistant.const import EntityCategory
@@ -27,7 +28,9 @@ from .coordinator import (
     UnraidInfraCoordinator,
     UnraidStorageCoordinator,
     UnraidSystemCoordinator,
+    find_container,
 )
+from .docker_entities import DockerEntityKind, validated_http_url
 from .entity import (
     UnraidBaseEntity,
     UnraidCoordinator,
@@ -180,15 +183,65 @@ class DiskHealthBinarySensor(UnraidBinarySensorEntity[UnraidStorageCoordinator])
         if disk.isSpinning is not None:
             attrs["standby"] = not disk.isSpinning
             attrs["spinning"] = disk.isSpinning
+        if disk.rotational is not None:
+            attrs["rotational"] = disk.rotational
+        if disk.transport is not None:
+            attrs["transport"] = disk.transport
         return attrs
+
+
+class DiskSpinStatusBinarySensor(UnraidBinarySensorEntity[UnraidStorageCoordinator]):
+    """Read-only disk spin status: ON = spinning, OFF = standby."""
+
+    _attr_translation_key = "disk_spin_status"
+    _attr_device_class = BinarySensorDeviceClass.RUNNING
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(
+        self,
+        coordinator: UnraidStorageCoordinator,
+        server_uuid: str,
+        server_name: str,
+        disk: ArrayDisk,
+    ) -> None:
+        """Initialize disk spin status binary sensor."""
+        self._disk_id = disk.id
+        self._disk_name = disk.name or disk.id
+        super().__init__(
+            coordinator=coordinator,
+            server_uuid=server_uuid,
+            server_name=server_name,
+            resource_id=f"disk_spin_status_{disk.id}",
+            name=f"Disk {self._disk_name} Spin Status",
+        )
+        self._attr_translation_placeholders = {"name": self._disk_name}
+
+    @property
+    def is_on(self) -> bool | None:
+        """Return True if the disk is spinning."""
+        data: UnraidStorageData | None = self.coordinator.data
+        if data is None:
+            return None
+        for disk in deduplicate_disks(
+            data.disks, data.parities, data.caches, data.boot
+        ):
+            if disk.id == self._disk_id:
+                return disk.isSpinning
+        return None
 
 
 class ParityStatusBinarySensor(UnraidBinarySensorEntity[UnraidStorageCoordinator]):
     """
     Parity check status binary sensor.
 
-    ON = Parity check is running or has issues (RUNNING, PAUSED, FAILED)
-    OFF = Parity check completed or never run (COMPLETED, NEVER_RUN, CANCELLED)
+    ON = Parity check failed or found errors
+    OFF = Parity check is healthy, with a known error count of zero
+    UNKNOWN = The error count is unavailable
+
+    unraid-api supplies the count from Unraid's sync error counter. If that is
+    unavailable, an idle server falls back to the latest parity history entry.
+    A running check has no such record, so it stays unknown rather than
+    reporting a false OK.
     """
 
     _attr_translation_key = "parity_status"
@@ -212,14 +265,21 @@ class ParityStatusBinarySensor(UnraidBinarySensorEntity[UnraidStorageCoordinator
 
     @property
     def is_on(self) -> bool | None:
-        """Return True if parity check is in progress or has issues."""
+        """Return True on problems, or None when the error count is unavailable."""
         data: UnraidStorageData | None = self.coordinator.data
         if data is None or data.parity_status is None:
             return None
         parity = data.parity_status
         if parity.status is None:
             return None
-        return parity.is_running or parity.has_problem
+        if parity.has_problem:
+            return True
+        if parity.errors is not None:
+            return False
+        if parity.is_running or not data.parity_history:
+            return None
+        errors = data.parity_history[0].errors
+        return None if errors is None else errors > 0
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
@@ -695,29 +755,34 @@ class ContainerUpdateAvailableBinarySensor(
             coordinator=coordinator,
             server_uuid=server_uuid,
             server_name=server_name,
-            resource_id=f"container_{self._container_name}_update",
+            resource_id=DockerEntityKind.LEGACY_UPDATE.resource_id(
+                self._container_name
+            ),
             name=f"Container {self._container_name} Update",
         )
         self._attr_translation_placeholders = {"name": self._container_name}
 
     def _get_container(self) -> DockerContainer | None:
         """Get current container from coordinator data."""
-        data: UnraidSystemData | None = self.coordinator.data
-        if data is None:
+        return find_container(self.coordinator.data, self._container_name)
+
+    @property
+    def entity_picture(self) -> str | None:
+        """Return validated container icon URL if available."""
+        container = self._get_container()
+        if container is None:
             return None
-        for c in data.containers:
-            if c.name.lstrip("/") == self._container_name:
-                return c
-        return None
+        return validated_http_url(container.iconUrl)
 
     @property
     def is_on(self) -> bool | None:
         """Return True if container has an update available."""
+        data: UnraidSystemData | None = self.coordinator.data
         container = self._get_container()
-        if container is None:
+        if data is None or container is None:
             return None
-        # Treat None (unknown) as False — no update detected
-        return container.isUpdateAvailable or False
+        # Keep the legacy binary sensor off when the status is unknown.
+        return data.container_update_available(container) is True
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
@@ -1242,6 +1307,35 @@ async def async_setup_entry(
                 )
             )
 
+    # Disk spin status binary sensors, including disks added after setup
+    entry.async_on_unload(
+        async_add_dynamic_resource_entities(
+            coordinator=storage_coordinator,
+            async_add_entities=async_add_entities,
+            get_resources=lambda: (
+                # Only rotational disks spin down: SSDs, NVMe drives and the
+                # boot flash drive are always active.
+                [
+                    disk
+                    for disk in deduplicate_disks(
+                        storage_coordinator.data.disks,
+                        storage_coordinator.data.parities,
+                        storage_coordinator.data.caches,
+                    )
+                    if disk.rotational is True
+                ]
+                if storage_coordinator.data
+                else []
+            ),
+            get_key=lambda disk: disk.id,
+            create_entities=lambda disk: [
+                DiskSpinStatusBinarySensor(
+                    storage_coordinator, server_uuid, server_name, disk
+                )
+            ],
+        )
+    )
+
     # UPS binary sensors (only created when UPS devices are connected)
     system_data = system_coordinator.data
     if system_data and system_data.ups_devices:
@@ -1318,24 +1412,22 @@ async def async_setup_entry(
     _LOGGER.debug("Adding %d binary_sensor entities", len(entities))
     async_add_entities(entities)
 
-    # Container update-available binary sensors (enabled by default).
-    # Containers created after setup get sensors on the next coordinator
-    # refresh — no integration reload needed.
-    entry.async_on_unload(
-        async_add_dynamic_resource_entities(
-            coordinator=system_coordinator,
-            async_add_entities=async_add_entities,
-            get_resources=lambda: (
-                system_coordinator.data.containers if system_coordinator.data else []
-            ),
-            get_key=lambda container: container.name.lstrip("/"),
-            create_entities=lambda container: [
-                ContainerUpdateAvailableBinarySensor(
-                    system_coordinator, server_uuid, server_name, container
-                )
-            ],
+    # Container update-available binary sensors (enabled by default), only
+    # while container updates are on. Containers created after setup get
+    # sensors on the next coordinator refresh — no integration reload needed.
+    if system_coordinator.docker_entities.updates_enabled:
+        entry.async_on_unload(
+            system_coordinator.docker_entities.async_register_platform(
+                coordinator=system_coordinator,
+                platform="binary_sensor",
+                async_add_entities=async_add_entities,
+                create_entities=lambda container: [
+                    ContainerUpdateAvailableBinarySensor(
+                        system_coordinator, server_uuid, server_name, container
+                    )
+                ],
+            )
         )
-    )
 
     # Network interface link status binary sensors (Unraid API 4.35+ / unraid-api 1.13+)
     entry.async_on_unload(

@@ -1,4 +1,10 @@
-import { LitElement, html, nothing, type PropertyValues, type TemplateResult } from "lit";
+import {
+  LitElement,
+  html,
+  nothing,
+  type PropertyValues,
+  type TemplateResult,
+} from "lit";
 import { type CardConfig } from "./config";
 import { dashboardCardStyles } from "./dashboard-cards-styles";
 import {
@@ -13,9 +19,7 @@ export abstract class BaseUnraidCard extends LitElement {
   static override styles = dashboardCardStyles;
   static editorTag = "";
 
-  static async getConfigElement(this: {
-    editorTag: string;
-  }): Promise<HTMLElement> {
+  static async getConfigElement(this: { editorTag: string }): Promise<HTMLElement> {
     return document.createElement(this.editorTag);
   }
 
@@ -59,8 +63,29 @@ export abstract class BaseUnraidCard extends LitElement {
     return 4;
   }
 
+  /** Resolve workload labels without depending on translated entity names. */
+  protected getWorkloadLabel(
+    entity: HassEntity,
+    attribute: "container_name" | "vm_name",
+    slug: string,
+    labels?: Record<string, string>
+  ): { name: string; rawName: string } {
+    const raw = entity.attributes[attribute];
+    const workloadName = typeof raw === "string" && raw.trim() ? raw : undefined;
+    const override = labels?.[workloadName ?? slug];
+    const friendly =
+      this.hass?.formatEntityName?.(entity) ?? entity.attributes.friendly_name;
+    const rawName =
+      workloadName ??
+      (typeof friendly === "string" && friendly.trim() ? friendly : slug);
+    return {
+      name: typeof override === "string" && override.trim() ? override : rawName,
+      rawName,
+    };
+  }
+
   getGridOptions() {
-    return { columns: 6, rows: 4, min_columns: 3, min_rows: 3 };
+    return { columns: 12, min_columns: 6 };
   }
 
   /** Get all Unraid server devices registered in Home Assistant */
@@ -91,10 +116,7 @@ export abstract class BaseUnraidCard extends LitElement {
   /**
    * Find an entity by translation key or entity_id suffix.
    */
-  protected getEntity(
-    translationKey: string,
-    domain?: string
-  ): HassEntity | undefined {
+  protected getEntity(translationKey: string, domain?: string): HassEntity | undefined {
     if (!this.hass?.states) return undefined;
     const device = this.getActiveDevice();
     const deviceId = device?.id;
@@ -171,6 +193,9 @@ export abstract class BaseUnraidCard extends LitElement {
     >();
 
     for (const [entityId, stateObj] of Object.entries(this.hass.states)) {
+      const registry = this.hass.entities?.[entityId];
+      if (registry?.platform && registry.platform !== "unraid") continue;
+      if (device && registry?.device_id && registry.device_id !== device.id) continue;
       if (cleanName && !entityId.includes(cleanName)) continue;
       const match = entityId.match(
         /_network_([a-zA-Z0-9_-]+)_(inbound(?:_throughput)?|outbound(?:_throughput)?|rx(?:_throughput)?|tx(?:_throughput)?|speed|ip|ip_address|link)$/i
@@ -187,7 +212,8 @@ export abstract class BaseUnraidCard extends LitElement {
       }
       const entry = ifaceMap.get(ifaceName)!;
       if (prop.startsWith("inbound") || prop.startsWith("rx")) entry.rx = stateObj;
-      else if (prop.startsWith("outbound") || prop.startsWith("tx")) entry.tx = stateObj;
+      else if (prop.startsWith("outbound") || prop.startsWith("tx"))
+        entry.tx = stateObj;
       else if (prop === "speed") entry.speed = stateObj;
       else if (prop === "ip" || prop === "ip_address") entry.ip = stateObj;
       else if (prop === "link") entry.link = stateObj;
@@ -212,8 +238,7 @@ export abstract class BaseUnraidCard extends LitElement {
       if (!s.entity_id.startsWith("sensor.")) return false;
       if (cleanName && !s.entity_id.includes(cleanName)) return false;
       return (
-        (s.entity_id.includes("_disk_flash_") ||
-          s.entity_id.includes("_disk_boot_")) &&
+        (s.entity_id.includes("_disk_flash_") || s.entity_id.includes("_disk_boot_")) &&
         s.entity_id.endsWith("_usage")
       );
     });
@@ -222,10 +247,7 @@ export abstract class BaseUnraidCard extends LitElement {
   /**
    * Find all entities matching a translation key (e.g. disks, docker containers).
    */
-  protected getEntities(
-    translationKey: string,
-    domain?: string
-  ): HassEntity[] {
+  protected getEntities(translationKey: string, domain?: string): HassEntity[] {
     if (!this.hass?.states) return [];
     const device = this.getActiveDevice();
     const deviceId = device?.id;
@@ -262,7 +284,7 @@ export abstract class BaseUnraidCard extends LitElement {
             s.entity_id.includes("_parity") ||
             s.entity_id.includes("_boot") ||
             s.entity_id.includes("_flash")) &&
-          s.entity_id.endsWith("_usage") &&
+          /_usage(?:_\d+)?$/.test(s.entity_id) &&
           !s.entity_id.includes("_array_usage") &&
           !s.entity_id.includes("_share_")
         );
@@ -273,7 +295,7 @@ export abstract class BaseUnraidCard extends LitElement {
             s.entity_id.includes("_cache") ||
             s.entity_id.includes("_parity") ||
             s.entity_id.includes("_boot")) &&
-          (s.entity_id.endsWith("_temperature") || s.entity_id.includes("_temp"))
+          /_(?:temperature|temp)(?:_\d+)?$/.test(s.entity_id)
         );
       }
       if (translationKey === "disk_spin") {
@@ -281,7 +303,7 @@ export abstract class BaseUnraidCard extends LitElement {
           (s.entity_id.includes("_disk_") ||
             s.entity_id.includes("_cache") ||
             s.entity_id.includes("_parity")) &&
-          s.entity_id.includes("_spin")
+          /_spin(?:_\d+)?$/.test(s.entity_id)
         );
       }
       if (translationKey === "disk_health") {
@@ -290,14 +312,11 @@ export abstract class BaseUnraidCard extends LitElement {
             s.entity_id.includes("_cache") ||
             s.entity_id.includes("_parity") ||
             s.entity_id.includes("_boot")) &&
-          (s.entity_id.endsWith("_health") || s.entity_id.includes("_health_"))
+          /_health(?:_\d+)?$/.test(s.entity_id)
         );
       }
       if (translationKey === "share_usage" || translationKey === "share") {
-        return (
-          s.entity_id.includes("_share_") &&
-          s.entity_id.endsWith("_usage")
-        );
+        return s.entity_id.includes("_share_") && s.entity_id.endsWith("_usage");
       }
       const objectId = s.entity_id.split(".")[1] || "";
       return (
@@ -330,9 +349,117 @@ export abstract class BaseUnraidCard extends LitElement {
     if (typeof pattern === "string") {
       return this.hass.states[pattern];
     }
-    return Object.values(this.hass.states).find((s) =>
-      pattern.test(s.entity_id)
+    return Object.values(this.hass.states).find((s) => pattern.test(s.entity_id));
+  }
+
+  /** Format a numeric reading with its HA display unit and locale. */
+  protected numericStateText(entity?: HassEntity): string | undefined {
+    if (!entity?.state.trim() || !Number.isFinite(Number(entity.state)))
+      return undefined;
+    if (this.hass?.formatEntityState) return this.hass.formatEntityState(entity);
+    const unit = entity.attributes.unit_of_measurement;
+    return `${entity.state}${typeof unit === "string" && unit.trim() ? ` ${unit}` : ""}`;
+  }
+
+  /** Respect HA display preferences, with unit-aware formatting for legacy hosts. */
+  protected rateText(entity?: HassEntity): string | undefined {
+    if (!entity?.state.trim()) return undefined;
+    const value = Number(entity.state);
+    if (!Number.isFinite(value)) return undefined;
+    if (this.hass?.formatEntityState)
+      return this.hass.formatEntityState(
+        value < 0 ? { ...entity, state: "0" } : entity
+      );
+    const rate = Math.max(0, value);
+    const rawUnit = entity.attributes.unit_of_measurement;
+    const unit = typeof rawUnit === "string" ? rawUnit.trim() : "";
+    if (!unit) {
+      return rate < 0.1
+        ? `${(rate * 1000).toFixed(1)} kB/s`
+        : `${rate.toFixed(2)} MB/s`;
+    }
+    const decimalUnits = ["B/s", "kB/s", "MB/s", "GB/s"];
+    const binaryUnits = ["B/s", "KiB/s", "MiB/s", "GiB/s"];
+    const binary = binaryUnits.includes(unit) && unit !== "B/s";
+    const units = binary ? binaryUnits : decimalUnits;
+    const sourceIndex = units.indexOf(unit);
+    if (sourceIndex < 0) return `${rate} ${unit}`;
+    const base = binary ? 1024 : 1000;
+    let scaled = rate * base ** sourceIndex;
+    let index = 0;
+    while (scaled >= base && index < units.length - 1) {
+      scaled /= base;
+      index++;
+    }
+    return `${scaled.toFixed(2)} ${units[index]}`;
+  }
+
+  /** Select the first usable current or legacy attribute, preserving zero. */
+  protected attributeText(
+    entity: HassEntity | undefined,
+    keys: readonly string[]
+  ): string | undefined {
+    for (const key of keys) {
+      const value = entity?.attributes[key];
+      if (typeof value === "number" && Number.isFinite(value)) return String(value);
+      if (
+        typeof value === "string" &&
+        value.trim() &&
+        !["unknown", "unavailable"].includes(value.trim().toLowerCase())
+      )
+        return value;
+    }
+    return undefined;
+  }
+
+  protected formatState(entity?: HassEntity, fallback = "Unavailable"): string {
+    if (!entity) return fallback;
+    return (
+      this.hass?.formatEntityState?.(entity) ??
+      { unknown: "Unknown", unavailable: "Unavailable" }[entity.state] ??
+      entity.state
     );
+  }
+
+  protected percentValue(entity?: HassEntity): number | null {
+    if (!entity?.state.trim()) return null;
+    const value = Number(entity.state);
+    return Number.isFinite(value)
+      ? Math.round(Math.min(100, Math.max(0, value)))
+      : null;
+  }
+
+  protected handleTabKeydown(event: KeyboardEvent): void {
+    if (
+      event.altKey ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.shiftKey ||
+      !["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)
+    )
+      return;
+    const tabs = [
+      ...(event.currentTarget as HTMLElement).querySelectorAll<HTMLButtonElement>(
+        'button[role="tab"]'
+      ),
+    ];
+    const target = (event.target as Element).closest<HTMLButtonElement>(
+      'button[role="tab"]'
+    );
+    const current = target ? tabs.indexOf(target) : -1;
+    if (current < 0) return;
+    const rtl = getComputedStyle(this).direction === "rtl";
+    const step = (event.key === "ArrowRight" ? 1 : -1) * (rtl ? -1 : 1);
+    const next =
+      event.key === "Home"
+        ? 0
+        : event.key === "End"
+          ? tabs.length - 1
+          : (current + step + tabs.length) % tabs.length;
+    event.preventDefault();
+    tabs[next]?.focus();
+    for (const [index, tab] of tabs.entries()) tab.tabIndex = index === next ? 0 : -1;
+    tabs[next]?.scrollIntoView({ block: "nearest", inline: "nearest" });
   }
 
   /** Toggle switch service call */
@@ -378,7 +505,7 @@ export abstract class BaseUnraidCard extends LitElement {
         <div class="header-main">
           <div class="header-icon">${iconTemplate(iconPath, 22)}</div>
           <div class="header-titles">
-            <span class="header-title">${title}</span>
+            <h2 class="header-title">${title}</h2>
             <span class="header-subtitle">${subtitle}</span>
           </div>
         </div>

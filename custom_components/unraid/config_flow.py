@@ -12,8 +12,12 @@ from homeassistant import config_entries
 from homeassistant.config_entries import OptionsFlowWithReload
 from homeassistant.const import CONF_API_KEY, CONF_HOST, CONF_PORT, CONF_SSL
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.selector import (
+    TextSelector,
+    TextSelectorConfig,
+    TextSelectorType,
+)
 from unraid_api import MIN_API_VERSION, UnraidClient
 from unraid_api.exceptions import (
     UnraidAuthenticationError,
@@ -23,20 +27,20 @@ from unraid_api.exceptions import (
 )
 
 from .const import (
-    CONF_ENABLE_CONTAINER_UPDATES,
     CONF_IGNORE_SSL,
     CONF_UPS_CAPACITY_VA,
     CONF_UPS_NOMINAL_POWER,
-    DEFAULT_ENABLE_CONTAINER_UPDATES,
     DEFAULT_PORT,
     DEFAULT_UPS_CAPACITY_VA,
     DEFAULT_UPS_NOMINAL_POWER,
     DOMAIN,
-    REPAIR_AUTH_FAILED,
     is_placeholder_uuid,
 )
+from .monitoring import MONITORING_OPTIONS, UPS_MONITORING
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from homeassistant.config_entries import ConfigFlowResult
 
 _LOGGER = logging.getLogger(__name__)
@@ -44,6 +48,11 @@ _LOGGER = logging.getLogger(__name__)
 MAX_HOSTNAME_LEN = 253
 MIN_PORT = 1
 MAX_PORT = 65535
+
+
+def _api_key_selector() -> TextSelector:
+    """Return the password text selector used for API key inputs."""
+    return TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD))
 
 
 class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -106,14 +115,16 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
             # If no errors, create entry
             if not errors:
+                host = user_input[CONF_HOST].strip()
+                api_key = user_input[CONF_API_KEY].strip()
                 # Use server UUID as unique ID (stable across hostname changes)
                 # Fall back to host if UUID not available
-                unique_id = self._server_uuid or user_input[CONF_HOST]
+                unique_id = self._server_uuid or host
                 await self.async_set_unique_id(unique_id)
                 self._abort_if_unique_id_configured()
 
                 # Use server hostname as title (more readable than IP)
-                title = self._server_hostname or user_input[CONF_HOST]
+                title = self._server_hostname or host
 
                 _LOGGER.info(
                     "Creating config entry for %s (UUID: %s) port=%s ssl=%s "
@@ -127,16 +138,16 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 return self.async_create_entry(
                     title=title,
                     data={
-                        CONF_HOST: user_input[CONF_HOST],
+                        CONF_HOST: host,
                         CONF_PORT: user_input.get(CONF_PORT, DEFAULT_PORT),
-                        CONF_API_KEY: user_input[CONF_API_KEY],
+                        CONF_API_KEY: api_key,
                         CONF_SSL: self._use_ssl,
                         CONF_IGNORE_SSL: self._ignore_ssl,
                     },
                     options={
-                        CONF_ENABLE_CONTAINER_UPDATES: (
-                            DEFAULT_ENABLE_CONTAINER_UPDATES
-                        ),
+                        # Save each monitoring option default; the user
+                        # form does not show them.
+                        **{option.key: option.default for option in MONITORING_OPTIONS},
                         CONF_UPS_CAPACITY_VA: DEFAULT_UPS_CAPACITY_VA,
                         CONF_UPS_NOMINAL_POWER: DEFAULT_UPS_NOMINAL_POWER,
                     },
@@ -149,7 +160,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 vol.Required(CONF_PORT, default=DEFAULT_PORT): vol.All(
                     vol.Coerce(int), vol.Range(min=MIN_PORT, max=MAX_PORT)
                 ),
-                vol.Required(CONF_API_KEY): str,
+                vol.Required(CONF_API_KEY): _api_key_selector(),
             }
         )
 
@@ -378,7 +389,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     async def async_step_reauth(
         self,
-        entry_data: dict[str, Any],
+        entry_data: Mapping[str, Any],
     ) -> ConfigFlowResult:
         """Handle reauth when API key becomes invalid."""
         return await self.async_step_reauth_confirm()
@@ -391,42 +402,44 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         reauth_entry = self._get_reauth_entry()
 
         if user_input is not None:
-            # Test the new API key with existing connection settings
-            test_input = {
-                CONF_HOST: reauth_entry.data[CONF_HOST],
-                CONF_PORT: reauth_entry.data.get(CONF_PORT, DEFAULT_PORT),
-                CONF_API_KEY: user_input[CONF_API_KEY],
-            }
+            api_key = user_input.get(CONF_API_KEY, "").strip()
+            if not api_key:
+                errors[CONF_API_KEY] = "required"
+            else:
+                # Test the new API key with existing connection settings
+                test_input = {
+                    CONF_HOST: reauth_entry.data[CONF_HOST],
+                    CONF_PORT: reauth_entry.data.get(CONF_PORT, DEFAULT_PORT),
+                    CONF_API_KEY: api_key,
+                }
 
-            try:
-                await self._test_connection(test_input)
+                try:
+                    await self._test_connection(test_input)
 
-                # Clear auth repair issue
-                ir.async_delete_issue(self.hass, DOMAIN, REPAIR_AUTH_FAILED)
+                    return self.async_update_reload_and_abort(
+                        reauth_entry,
+                        data_updates={
+                            **user_input,
+                            CONF_API_KEY: api_key,
+                            CONF_SSL: self._use_ssl,
+                            CONF_IGNORE_SSL: self._ignore_ssl,
+                        },
+                        reason="reauth_successful",
+                    )
 
-                return self.async_update_reload_and_abort(
-                    reauth_entry,
-                    data_updates={
-                        **user_input,
-                        CONF_SSL: self._use_ssl,
-                        CONF_IGNORE_SSL: self._ignore_ssl,
-                    },
-                    reason="reauth_successful",
-                )
-
-            except InvalidAuthError:
-                errors["base"] = "invalid_auth"
-            except CannotConnectError:
-                errors["base"] = "cannot_connect"
-            except UnsupportedVersionError:
-                errors["base"] = "unsupported_version"
-            except Exception:  # pylint: disable=broad-except
-                _LOGGER.exception("Unexpected error during reauth")
-                errors["base"] = "unknown"
+                except InvalidAuthError:
+                    errors["base"] = "invalid_auth"
+                except CannotConnectError:
+                    errors["base"] = "cannot_connect"
+                except UnsupportedVersionError:
+                    errors["base"] = "unsupported_version"
+                except Exception:  # pylint: disable=broad-except
+                    _LOGGER.exception("Unexpected error during reauth")
+                    errors["base"] = "unknown"
 
         return self.async_show_form(
             step_id="reauth_confirm",
-            data_schema=vol.Schema({vol.Required(CONF_API_KEY): str}),
+            data_schema=vol.Schema({vol.Required(CONF_API_KEY): _api_key_selector()}),
             errors=errors,
             description_placeholders={"host": reauth_entry.data[CONF_HOST]},
         )
@@ -451,6 +464,8 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         reconfigure_entry,
                         data_updates={
                             **user_input,
+                            CONF_HOST: user_input[CONF_HOST].strip(),
+                            CONF_API_KEY: user_input[CONF_API_KEY].strip(),
                             CONF_SSL: self._use_ssl,
                             CONF_IGNORE_SSL: self._ignore_ssl,
                         },
@@ -478,7 +493,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         CONF_PORT,
                         default=reconfigure_entry.data.get(CONF_PORT, DEFAULT_PORT),
                     ): vol.All(vol.Coerce(int), vol.Range(min=MIN_PORT, max=MAX_PORT)),
-                    vol.Required(CONF_API_KEY): str,
+                    vol.Required(CONF_API_KEY): _api_key_selector(),
                 }
             ),
             errors=errors,
@@ -492,10 +507,16 @@ class UnraidOptionsFlowHandler(OptionsFlowWithReload):
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Handle the init step to configure integration behaviour and UPS settings."""
-        if user_input is not None:
-            return self.async_create_entry(title="", data=user_input)
-
         options = self.config_entry.options
+
+        if user_input is not None:
+            # The UPS fields are hidden when no UPS is found or UPS monitoring
+            # is off. Keep their saved values, so that turning UPS monitoring
+            # on again restores them.
+            for key in (CONF_UPS_CAPACITY_VA, CONF_UPS_NOMINAL_POWER):
+                if key not in user_input and key in options:
+                    user_input[key] = options[key]
+            return self.async_create_entry(data=user_input)
 
         # Check if UPS devices are detected
         has_ups = False
@@ -512,18 +533,15 @@ class UnraidOptionsFlowHandler(OptionsFlowWithReload):
         # Users can use homeassistant.update_entity service for custom refresh rates
         schema_dict: dict[vol.Marker, Any] = {}
 
-        # General behavioural toggles (always shown, independent of hardware)
-        schema_dict[
-            vol.Optional(
-                CONF_ENABLE_CONTAINER_UPDATES,
-                default=options.get(
-                    CONF_ENABLE_CONTAINER_UPDATES, DEFAULT_ENABLE_CONTAINER_UPDATES
-                ),
-            )
-        ] = bool
+        # Monitoring option toggles (always shown, independent of hardware)
+        for option in MONITORING_OPTIONS:
+            schema_dict[
+                vol.Optional(option.key, default=option.is_enabled(options))
+            ] = bool
+        ups_monitoring = UPS_MONITORING.is_enabled(options)
 
-        # UPS options only shown if UPS is detected
-        if has_ups:
+        # UPS options only shown if UPS monitoring is on and a UPS is detected
+        if ups_monitoring and has_ups:
             schema_dict[
                 vol.Optional(
                     CONF_UPS_CAPACITY_VA,

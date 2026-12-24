@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import timedelta
-from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from homeassistant.exceptions import ConfigEntryAuthFailed
@@ -31,12 +32,22 @@ from unraid_api.models import (
     VmDomain,
 )
 
-from custom_components.unraid.const import DOCKER_POLL_INTERVAL
+from custom_components.unraid.const import (
+    CONF_ENABLE_NETWORK_MONITORING,
+    CONF_ENABLE_UPS_MONITORING,
+    DOCKER_POLL_INTERVAL,
+    SYSTEM_POLL_INTERVAL,
+    UPS_BACKOFF_FAILURE_THRESHOLD,
+    UPS_BACKOFF_INTERVAL,
+)
 from custom_components.unraid.coordinator import (
     UnraidInfraCoordinator,
     UnraidStorageCoordinator,
     UnraidSystemCoordinator,
 )
+
+if TYPE_CHECKING:
+    from homeassistant.core import HomeAssistant
 
 # =============================================================================
 # Helper Functions to Create Test Models
@@ -166,10 +177,12 @@ def mock_api_client():
     # All methods that the coordinator uses are async
     client.get_server_info = AsyncMock(return_value=make_server_info())
     client.get_system_metrics_safe = AsyncMock(return_value=make_system_metrics())
+    client.get_system_metrics = AsyncMock(return_value=make_system_metrics())
     client.get_notification_overview = AsyncMock(
         return_value=make_notification_overview()
     )
     client.typed_get_containers_safe = AsyncMock(return_value=[])
+    client.get_container_update_statuses = AsyncMock(return_value=[])
     client.get_network_metrics = AsyncMock(return_value=[])
     client.typed_get_vms = AsyncMock(return_value=[])
     client.typed_get_ups_devices = AsyncMock(return_value=[])
@@ -656,6 +669,285 @@ async def test_system_coordinator_handles_ups_query_failure(
     assert data is not None
     assert data.ups_devices == []
     assert data.info is not None
+
+
+@pytest.mark.asyncio
+async def test_system_coordinator_skips_ups_query_when_monitoring_disabled(
+    hass, mock_api_client, mock_config_entry
+):
+    """With UPS monitoring off, the UPS query never runs (#469)."""
+    mock_config_entry.options = {CONF_ENABLE_UPS_MONITORING: False}
+    coordinator = UnraidSystemCoordinator(
+        hass, mock_api_client, "tower", mock_config_entry, make_server_info()
+    )
+    coordinator.request_ups_query()
+    for _ in range(UPS_BACKOFF_FAILURE_THRESHOLD + 1):
+        data = await coordinator._async_update_data()
+
+    mock_api_client.typed_get_ups_devices.assert_not_called()
+    assert data.ups_devices == []
+    assert coordinator.ups_monitoring_enabled is False
+
+
+@pytest.mark.asyncio
+async def test_system_coordinator_skips_network_queries_when_monitoring_disabled(
+    hass, mock_api_client, mock_config_entry, monkeypatch
+):
+    """With network monitoring off, no network query runs on any path (#491)."""
+    fake_time = {"now": 1000.0}
+    monkeypatch.setattr(
+        "custom_components.unraid.coordinator.time.monotonic",
+        lambda: fake_time["now"],
+    )
+    mock_config_entry.options = {CONF_ENABLE_NETWORK_MONITORING: False}
+    coordinator = UnraidSystemCoordinator(
+        hass, mock_api_client, "tower", mock_config_entry, make_server_info()
+    )
+
+    # First poll takes the Docker-refresh path, the second (within the Docker
+    # interval) the plain system path.
+    await coordinator._async_update_data()
+    fake_time["now"] += SYSTEM_POLL_INTERVAL
+    data = await coordinator._async_update_data()
+    assert mock_api_client.typed_get_containers_safe.call_count == 1
+
+    mock_api_client.get_network_metrics.assert_not_awaited()
+    mock_api_client.typed_get_network_interfaces.assert_not_awaited()
+    assert coordinator.network_monitoring_enabled is False
+    assert data.network_metrics == []
+    assert data.network_interfaces == []
+    # A skipped query is a successful empty inventory, not a failure.
+    assert coordinator.optional_query_status["network_metrics"] is True
+    assert coordinator.optional_query_status["network_interfaces"] is True
+    # Other optional queries still run.
+    mock_api_client.typed_get_vms.assert_awaited()
+    mock_api_client.typed_get_ups_devices.assert_awaited()
+
+
+@pytest.mark.asyncio
+async def test_system_coordinator_skips_network_and_ups_when_both_disabled(
+    hass, mock_api_client, mock_config_entry, caplog
+):
+    """UPS and network toggles are independent; both off skips both (#491)."""
+    mock_config_entry.options = {
+        CONF_ENABLE_NETWORK_MONITORING: False,
+        CONF_ENABLE_UPS_MONITORING: False,
+    }
+    coordinator = UnraidSystemCoordinator(
+        hass, mock_api_client, "tower", mock_config_entry, make_server_info()
+    )
+
+    with caplog.at_level(logging.DEBUG, logger="custom_components.unraid"):
+        data = await coordinator._async_update_data()
+
+    mock_api_client.get_network_metrics.assert_not_awaited()
+    mock_api_client.typed_get_network_interfaces.assert_not_awaited()
+    mock_api_client.typed_get_ups_devices.assert_not_awaited()
+    assert data.network_metrics == []
+    assert data.network_interfaces == []
+    assert data.ups_devices == []
+    # Docker, VM and system metrics still update.
+    mock_api_client.typed_get_containers_safe.assert_awaited()
+    mock_api_client.typed_get_vms.assert_awaited()
+    mock_api_client.get_system_metrics_safe.assert_awaited()
+    assert all(coordinator.optional_query_status.values())
+    # Disabled monitoring is not a failure, so nothing about the network is logged.
+    assert not [r for r in caplog.records if "etwork" in r.getMessage()]
+
+
+@pytest.mark.asyncio
+async def test_system_coordinator_queries_network_when_monitoring_enabled(
+    hass, mock_api_client, mock_config_entry
+):
+    """Network monitoring defaults to on and queries both network inventories."""
+    mock_config_entry.options = {}
+    coordinator = UnraidSystemCoordinator(
+        hass, mock_api_client, "tower", mock_config_entry, make_server_info()
+    )
+
+    await coordinator._async_update_data()
+
+    assert coordinator.network_monitoring_enabled is True
+    mock_api_client.get_network_metrics.assert_awaited_once()
+    mock_api_client.typed_get_network_interfaces.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_system_coordinator_backs_off_ups_query_without_ups(
+    hass, mock_api_client, mock_config_entry, monkeypatch
+):
+    """Repeated UPS failures with no UPS seen slow the UPS query down."""
+    fake_time = {"now": 1000.0}
+    monkeypatch.setattr(
+        "custom_components.unraid.coordinator.time.monotonic",
+        lambda: fake_time["now"],
+    )
+    mock_api_client.typed_get_ups_devices.side_effect = UnraidAPIError(
+        "No UPS data returned from apcaccess"
+    )
+    coordinator = UnraidSystemCoordinator(
+        hass, mock_api_client, "tower", mock_config_entry, make_server_info()
+    )
+
+    # Each poll queries the UPS until the failure threshold is reached.
+    for _ in range(UPS_BACKOFF_FAILURE_THRESHOLD):
+        await coordinator._async_update_data()
+        fake_time["now"] += SYSTEM_POLL_INTERVAL
+    assert (
+        mock_api_client.typed_get_ups_devices.call_count
+        == UPS_BACKOFF_FAILURE_THRESHOLD
+    )
+    assert coordinator._ups_backoff_active is True
+
+    # During the backoff interval, polls skip the UPS query. Other data still
+    # refreshes on each poll.
+    metrics_calls = mock_api_client.get_system_metrics_safe.call_count
+    data = await coordinator._async_update_data()
+    assert (
+        mock_api_client.typed_get_ups_devices.call_count
+        == UPS_BACKOFF_FAILURE_THRESHOLD
+    )
+    assert mock_api_client.get_system_metrics_safe.call_count == metrics_calls + 1
+    assert data.ups_devices == []
+    assert coordinator.optional_query_status["ups_devices"] is False
+
+    # After the backoff interval, the UPS query runs again.
+    fake_time["now"] += UPS_BACKOFF_INTERVAL
+    await coordinator._async_update_data()
+    assert (
+        mock_api_client.typed_get_ups_devices.call_count
+        == UPS_BACKOFF_FAILURE_THRESHOLD + 1
+    )
+    assert coordinator._ups_backoff_active is True
+
+
+@pytest.mark.asyncio
+async def test_system_coordinator_ups_backoff_ends_when_ups_found(
+    hass, mock_api_client, mock_config_entry, monkeypatch
+):
+    """A UPS found on a backoff retry restores the UPS query on each poll."""
+    fake_time = {"now": 1000.0}
+    monkeypatch.setattr(
+        "custom_components.unraid.coordinator.time.monotonic",
+        lambda: fake_time["now"],
+    )
+    mock_api_client.typed_get_ups_devices.side_effect = UnraidAPIError("No UPS")
+    coordinator = UnraidSystemCoordinator(
+        hass, mock_api_client, "tower", mock_config_entry, make_server_info()
+    )
+    for _ in range(UPS_BACKOFF_FAILURE_THRESHOLD):
+        await coordinator._async_update_data()
+        fake_time["now"] += SYSTEM_POLL_INTERVAL
+    assert coordinator._ups_backoff_active is True
+
+    mock_api_client.typed_get_ups_devices.side_effect = None
+    mock_api_client.typed_get_ups_devices.return_value = [make_ups()]
+    fake_time["now"] += UPS_BACKOFF_INTERVAL
+    data = await coordinator._async_update_data()
+    assert len(data.ups_devices) == 1
+    assert coordinator._ups_backoff_active is False
+
+    calls = mock_api_client.typed_get_ups_devices.call_count
+    fake_time["now"] += SYSTEM_POLL_INTERVAL
+    await coordinator._async_update_data()
+    assert mock_api_client.typed_get_ups_devices.call_count == calls + 1
+
+
+@pytest.mark.asyncio
+async def test_system_coordinator_no_ups_backoff_after_ups_seen(
+    hass, mock_api_client, mock_config_entry, monkeypatch
+):
+    """A known UPS keeps the UPS query on each poll, even after failures."""
+    fake_time = {"now": 1000.0}
+    monkeypatch.setattr(
+        "custom_components.unraid.coordinator.time.monotonic",
+        lambda: fake_time["now"],
+    )
+    mock_api_client.typed_get_ups_devices.return_value = [make_ups()]
+    coordinator = UnraidSystemCoordinator(
+        hass, mock_api_client, "tower", mock_config_entry, make_server_info()
+    )
+    await coordinator._async_update_data()
+
+    mock_api_client.typed_get_ups_devices.side_effect = UnraidAPIError(
+        "apcupsd stopped"
+    )
+    polls = UPS_BACKOFF_FAILURE_THRESHOLD + 2
+    for _ in range(polls):
+        fake_time["now"] += SYSTEM_POLL_INTERVAL
+        data = await coordinator._async_update_data()
+    assert mock_api_client.typed_get_ups_devices.call_count == 1 + polls
+    assert coordinator._ups_backoff_active is False
+    # The last known-good UPS stays in the data.
+    assert len(data.ups_devices) == 1
+
+
+@pytest.mark.asyncio
+async def test_system_coordinator_ups_success_without_devices_resets_failures(
+    hass, mock_api_client, mock_config_entry
+):
+    """A successful empty UPS result resets the failure count."""
+    mock_api_client.typed_get_ups_devices.side_effect = UnraidAPIError("No UPS")
+    coordinator = UnraidSystemCoordinator(
+        hass, mock_api_client, "tower", mock_config_entry, make_server_info()
+    )
+    for _ in range(UPS_BACKOFF_FAILURE_THRESHOLD - 1):
+        await coordinator._async_update_data()
+
+    mock_api_client.typed_get_ups_devices.side_effect = None
+    mock_api_client.typed_get_ups_devices.return_value = []
+    await coordinator._async_update_data()
+
+    mock_api_client.typed_get_ups_devices.side_effect = UnraidAPIError("No UPS")
+    await coordinator._async_update_data()
+    assert coordinator._ups_backoff_active is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [UnraidConnectionError("down"), UnraidTimeoutError("slow")],
+)
+async def test_system_coordinator_transient_ups_errors_do_not_back_off(
+    hass, mock_api_client, mock_config_entry, error
+):
+    """Connection errors and timeouts do not count toward the UPS backoff."""
+    mock_api_client.typed_get_ups_devices.side_effect = error
+    coordinator = UnraidSystemCoordinator(
+        hass, mock_api_client, "tower", mock_config_entry, make_server_info()
+    )
+    polls = UPS_BACKOFF_FAILURE_THRESHOLD + 2
+    for _ in range(polls):
+        await coordinator._async_update_data()
+    assert coordinator._ups_backoff_active is False
+    assert mock_api_client.typed_get_ups_devices.call_count == polls
+
+
+@pytest.mark.asyncio
+async def test_system_coordinator_request_ups_query_skips_backoff_wait(
+    hass, mock_api_client, mock_config_entry, monkeypatch
+):
+    """request_ups_query() makes the next poll query UPS during backoff."""
+    fake_time = {"now": 1000.0}
+    monkeypatch.setattr(
+        "custom_components.unraid.coordinator.time.monotonic",
+        lambda: fake_time["now"],
+    )
+    mock_api_client.typed_get_ups_devices.side_effect = UnraidAPIError("No UPS")
+    coordinator = UnraidSystemCoordinator(
+        hass, mock_api_client, "tower", mock_config_entry, make_server_info()
+    )
+    for _ in range(UPS_BACKOFF_FAILURE_THRESHOLD):
+        await coordinator._async_update_data()
+        fake_time["now"] += SYSTEM_POLL_INTERVAL
+    assert coordinator._ups_backoff_active is True
+
+    mock_api_client.typed_get_ups_devices.side_effect = None
+    mock_api_client.typed_get_ups_devices.return_value = [make_ups()]
+    coordinator.request_ups_query()
+    data = await coordinator._async_update_data()
+    assert len(data.ups_devices) == 1
+    assert coordinator._ups_backoff_active is False
 
 
 @pytest.mark.asyncio
@@ -1741,334 +2033,6 @@ async def test_storage_coordinator_runtime_error_handled(
 
 
 # =============================================================================
-# Notification Event Detection Tests
-# =============================================================================
-
-
-class _NotificationListWrapper:
-    """Test helper to mimic typed notification wrapper objects."""
-
-    def __init__(self, notifications: list[dict[str, str]]) -> None:
-        """Initialize wrapper with notification list."""
-        self.list = notifications
-
-
-def _make_notification(
-    notification_id: str,
-    timestamp: str,
-    *,
-    notification_type: str = "UNREAD",
-) -> dict[str, str]:
-    """Create a test notification payload."""
-    return {
-        "id": notification_id,
-        "title": f"Title {notification_id}",
-        "subject": f"Subject {notification_id}",
-        "description": f"Description {notification_id}",
-        "timestamp": timestamp,
-        "formattedTimestamp": timestamp,
-        "importance": "INFO",
-        "link": "",
-        "type": notification_type,
-    }
-
-
-@pytest.mark.asyncio
-async def test_notification_events_first_run_baselines_without_emitting(
-    hass, mock_api_client, mock_config_entry
-):
-    """Test first run stores unread IDs and emits no events."""
-    mock_api_client.typed_get_notifications.return_value = [
-        _make_notification("n1", "2026-04-24T08:01:04.000Z"),
-        _make_notification("n2", "2026-04-24T08:02:04.000Z"),
-    ]
-    coordinator = UnraidSystemCoordinator(
-        hass, mock_api_client, "tower", mock_config_entry, make_server_info()
-    )
-
-    listener = MagicMock()
-    coordinator.async_add_event_listener(listener, "notification_created")
-
-    await coordinator._async_update_data()
-
-    listener.assert_not_called()
-    assert coordinator._seen_notification_ids == {"n1", "n2"}
-
-
-@pytest.mark.asyncio
-async def test_notification_events_emit_new_unread_once(
-    hass, mock_api_client, mock_config_entry
-):
-    """Test new unread notification emits exactly once."""
-    mock_api_client.typed_get_notifications.return_value = [
-        _make_notification("existing", "2026-04-24T08:01:04.000Z"),
-    ]
-    coordinator = UnraidSystemCoordinator(
-        hass, mock_api_client, "tower", mock_config_entry, make_server_info()
-    )
-    listener = MagicMock()
-    coordinator.async_add_event_listener(listener, "notification_created")
-
-    await coordinator._async_update_data()
-    listener.assert_not_called()
-
-    mock_api_client.typed_get_notifications.return_value = [
-        _make_notification("existing", "2026-04-24T08:01:04.000Z"),
-        _make_notification("new", "2026-04-24T08:03:04.000Z"),
-    ]
-    await coordinator._async_update_data()
-    await coordinator._async_update_data()
-
-    assert listener.call_count == 1
-    event_data = listener.call_args.args[0]
-    assert event_data.event_type == "notification_created"
-    assert event_data.notification_id == "new"
-
-
-@pytest.mark.asyncio
-async def test_notification_events_ignore_archived_notifications(
-    hass, mock_api_client, mock_config_entry
-):
-    """Test archived notifications never emit events."""
-    mock_api_client.typed_get_notifications.return_value = [
-        _make_notification(
-            "archived-notification",
-            "2026-04-24T08:01:04.000Z",
-            notification_type="ARCHIVE",
-        )
-    ]
-    coordinator = UnraidSystemCoordinator(
-        hass, mock_api_client, "tower", mock_config_entry, make_server_info()
-    )
-    listener = MagicMock()
-    coordinator.async_add_event_listener(listener, "notification_created")
-
-    await coordinator._async_update_data()
-
-    listener.assert_not_called()
-    assert "archived-notification" not in coordinator._seen_notification_ids
-
-
-@pytest.mark.asyncio
-async def test_notification_events_emit_oldest_first(
-    hass, mock_api_client, mock_config_entry
-):
-    """Test multiple unseen notifications are emitted oldest-first."""
-    mock_api_client.typed_get_notifications.return_value = []
-    coordinator = UnraidSystemCoordinator(
-        hass, mock_api_client, "tower", mock_config_entry, make_server_info()
-    )
-    listener = MagicMock()
-    coordinator.async_add_event_listener(listener, "notification_created")
-    await coordinator._async_update_data()
-
-    mock_api_client.typed_get_notifications.return_value = [
-        _make_notification("newer", "2026-04-24T08:03:04.000Z"),
-        _make_notification("older", "2026-04-24T08:02:04.000Z"),
-    ]
-    await coordinator._async_update_data()
-
-    assert listener.call_count == 2
-    ordered_ids = [call.args[0].notification_id for call in listener.call_args_list]
-    assert ordered_ids == ["older", "newer"]
-
-
-@pytest.mark.asyncio
-async def test_notification_events_none_response_ignored(
-    hass, mock_api_client, mock_config_entry, caplog
-):
-    """Test None notification response yields no events and no invalid-ID warning."""
-    mock_api_client.typed_get_notifications.return_value = None
-    coordinator = UnraidSystemCoordinator(
-        hass, mock_api_client, "tower", mock_config_entry, make_server_info()
-    )
-    listener = MagicMock()
-    coordinator.async_add_event_listener(listener, "notification_created")
-
-    await coordinator._async_update_data()
-
-    listener.assert_not_called()
-    assert "Skipping notification without ID" not in caplog.text
-
-
-@pytest.mark.asyncio
-async def test_notification_events_string_response_ignored(
-    hass, mock_api_client, mock_config_entry, caplog
-):
-    """Test string notification response is ignored instead of iterated by character."""
-    mock_api_client.typed_get_notifications.return_value = "oops"
-    coordinator = UnraidSystemCoordinator(
-        hass, mock_api_client, "tower", mock_config_entry, make_server_info()
-    )
-
-    await coordinator._async_update_data()
-
-    assert "Skipping notification without ID" not in caplog.text
-    assert coordinator._seen_notification_ids == set()
-
-
-@pytest.mark.asyncio
-async def test_notification_events_scalar_response_ignored(
-    hass, mock_api_client, mock_config_entry, caplog
-):
-    """Test numeric notification response is ignored safely."""
-    mock_api_client.typed_get_notifications.return_value = 123
-    coordinator = UnraidSystemCoordinator(
-        hass, mock_api_client, "tower", mock_config_entry, make_server_info()
-    )
-
-    await coordinator._async_update_data()
-
-    assert "Skipping notification without ID" not in caplog.text
-
-
-@pytest.mark.asyncio
-async def test_notification_events_model_list_response_supported(
-    hass, mock_api_client, mock_config_entry
-):
-    """Test wrapper/model notification response with `.list` is supported."""
-    mock_api_client.typed_get_notifications.return_value = _NotificationListWrapper(
-        [_make_notification("existing", "2026-04-24T08:01:04.000Z")]
-    )
-    coordinator = UnraidSystemCoordinator(
-        hass, mock_api_client, "tower", mock_config_entry, make_server_info()
-    )
-    listener = MagicMock()
-    coordinator.async_add_event_listener(listener, "notification_created")
-
-    await coordinator._async_update_data()
-
-    mock_api_client.typed_get_notifications.return_value = _NotificationListWrapper(
-        [
-            _make_notification("existing", "2026-04-24T08:01:04.000Z"),
-            _make_notification("new", "2026-04-24T08:03:04.000Z"),
-        ]
-    )
-    await coordinator._async_update_data()
-
-    assert listener.call_count == 1
-    assert listener.call_args.args[0].notification_id == "new"
-
-
-@pytest.mark.asyncio
-async def test_notification_events_extract_from_dict_response_and_emit(
-    hass, mock_api_client, mock_config_entry
-):
-    """Test dict notification responses extract list payload and emit unseen events."""
-    mock_api_client.typed_get_notifications.return_value = {
-        "overview": {"unread": {"total": 1}},
-        "list": [_make_notification("existing", "2026-04-24T08:01:04.000Z")],
-    }
-    coordinator = UnraidSystemCoordinator(
-        hass, mock_api_client, "tower", mock_config_entry, make_server_info()
-    )
-    listener = MagicMock()
-    coordinator.async_add_event_listener(listener, "notification_created")
-
-    await coordinator._async_update_data()
-    listener.assert_not_called()
-
-    mock_api_client.typed_get_notifications.return_value = {
-        "overview": {"unread": {"total": 2}},
-        "list": [
-            _make_notification("existing", "2026-04-24T08:01:04.000Z"),
-            _make_notification("new", "2026-04-24T08:03:04.000Z"),
-        ],
-    }
-    await coordinator._async_update_data()
-
-    assert listener.call_count == 1
-    assert listener.call_args.args[0].event_type == "notification_created"
-    assert listener.call_args.args[0].notification_id == "new"
-
-
-@pytest.mark.asyncio
-async def test_notification_events_empty_dict_list_does_not_warn_missing_id(
-    hass, mock_api_client, mock_config_entry, caplog
-):
-    """Test dict responses with empty list do not process top-level keys as items."""
-    mock_api_client.typed_get_notifications.return_value = {
-        "overview": {"unread": {"total": 0}},
-        "list": [],
-    }
-    coordinator = UnraidSystemCoordinator(
-        hass, mock_api_client, "tower", mock_config_entry, make_server_info()
-    )
-
-    await coordinator._async_update_data()
-
-    assert "Skipping notification without ID" not in caplog.text
-
-
-@pytest.mark.asyncio
-async def test_notification_events_list_response_still_works(
-    hass, mock_api_client, mock_config_entry
-):
-    """Test list notification responses remain supported."""
-    mock_api_client.typed_get_notifications.return_value = [
-        _make_notification("existing", "2026-04-24T08:01:04.000Z")
-    ]
-    coordinator = UnraidSystemCoordinator(
-        hass, mock_api_client, "tower", mock_config_entry, make_server_info()
-    )
-    listener = MagicMock()
-    coordinator.async_add_event_listener(listener, "notification_created")
-
-    await coordinator._async_update_data()
-
-    mock_api_client.typed_get_notifications.return_value = [
-        _make_notification("existing", "2026-04-24T08:01:04.000Z"),
-        _make_notification("new", "2026-04-24T08:03:04.000Z"),
-    ]
-    await coordinator._async_update_data()
-
-    assert listener.call_count == 1
-    assert listener.call_args.args[0].notification_id == "new"
-
-
-@pytest.mark.asyncio
-async def test_notification_response_dict_keys_never_processed_as_items(
-    hass, mock_api_client, mock_config_entry, caplog
-):
-    """Regression test for dict key iteration bug in notification extraction."""
-    mock_api_client.typed_get_notifications.return_value = {
-        "overview": {"unread": {"total": 1}},
-        "list": [_make_notification("only", "2026-04-24T08:01:04.000Z")],
-    }
-    coordinator = UnraidSystemCoordinator(
-        hass, mock_api_client, "tower", mock_config_entry, make_server_info()
-    )
-
-    await coordinator._async_update_data()
-
-    assert "Skipping notification without ID" not in caplog.text
-    assert "overview" not in coordinator._seen_notification_ids
-    assert "list" not in coordinator._seen_notification_ids
-    assert "only" in coordinator._seen_notification_ids
-
-
-@pytest.mark.asyncio
-async def test_notification_events_api_failure_keeps_seen_ids(
-    hass, mock_api_client, mock_config_entry
-):
-    """Test notification API failure does not clear seen IDs."""
-    mock_api_client.typed_get_notifications.return_value = [
-        _make_notification("seen", "2026-04-24T08:01:04.000Z")
-    ]
-    coordinator = UnraidSystemCoordinator(
-        hass, mock_api_client, "tower", mock_config_entry, make_server_info()
-    )
-    await coordinator._async_update_data()
-
-    mock_api_client.typed_get_notifications.side_effect = UnraidConnectionError(
-        "notification query failed"
-    )
-    await coordinator._async_update_data()
-
-    assert coordinator._seen_notification_ids == {"seen"}
-
-
-# =============================================================================
 # Notification Action Method Tests
 # =============================================================================
 
@@ -2267,6 +2231,33 @@ async def test_system_optional_queries_fail_gracefully(
     coordinator = _system_coordinator(hass, mock_api_client, mock_config_entry)
 
     assert await getattr(coordinator, method)() == expected
+
+
+@pytest.mark.asyncio
+async def test_docker_update_status_auth_failure(
+    hass: HomeAssistant, mock_api_client: MagicMock, mock_config_entry: MagicMock
+) -> None:
+    """Start reauthentication when the status query rejects the credentials."""
+    mock_api_client.get_container_update_statuses.side_effect = (
+        UnraidAuthenticationError("Invalid API key")
+    )
+    coordinator = _system_coordinator(hass, mock_api_client, mock_config_entry)
+
+    with pytest.raises(ConfigEntryAuthFailed, match="Authentication failed"):
+        await coordinator._async_update_data()
+
+
+async def test_storage_operation_vars_auth_failure(
+    hass: HomeAssistant, mock_api_client: MagicMock, mock_config_entry: MagicMock
+) -> None:
+    """Request reauthentication when the array operation read rejects the API key."""
+    mock_api_client.typed_get_vars.side_effect = UnraidAuthenticationError(
+        "Invalid API key"
+    )
+    coordinator = _storage_coordinator(hass, mock_api_client, mock_config_entry)
+
+    with pytest.raises(ConfigEntryAuthFailed, match="Authentication failed"):
+        await coordinator._async_update_data()
 
 
 @pytest.mark.asyncio
@@ -2482,108 +2473,6 @@ async def test_infra_update_auth_error_raises_config_entry_auth_failed(
         await coordinator._async_update_data()
 
 
-# =============================================================================
-# Notification Persistence / Event Listener Edge Cases
-# =============================================================================
-
-
-@pytest.mark.asyncio
-async def test_seen_notification_ids_load_failure_is_tolerated(
-    hass, mock_api_client, mock_config_entry
-):
-    """Storage load failures leave the coordinator functional."""
-    coordinator = _system_coordinator(hass, mock_api_client, mock_config_entry)
-    coordinator._seen_notification_store.async_load = AsyncMock(
-        side_effect=OSError("disk full")
-    )
-
-    await coordinator._async_load_seen_notification_ids()
-
-    assert coordinator._seen_ids_loaded is True
-    assert coordinator._seen_notification_ids == set()
-
-
-@pytest.mark.asyncio
-async def test_seen_notification_ids_save_failure_is_tolerated(
-    hass, mock_api_client, mock_config_entry
-):
-    """Storage save failures are logged but not raised."""
-    coordinator = _system_coordinator(hass, mock_api_client, mock_config_entry)
-    coordinator._seen_notification_store.async_save = AsyncMock(
-        side_effect=OSError("disk full")
-    )
-    coordinator._seen_notification_ids = {"n1"}
-
-    await coordinator._async_save_seen_notification_ids()  # must not raise
-
-
-def test_event_listener_remove_is_idempotent(hass, mock_api_client, mock_config_entry):
-    """Removing a listener twice (or after type cleanup) is safe."""
-    coordinator = _system_coordinator(hass, mock_api_client, mock_config_entry)
-
-    def listener(_event) -> None:
-        pass
-
-    remove = coordinator.async_add_event_listener(listener, "notification_created")
-    assert "notification_created" in coordinator._event_listeners
-    remove()
-    assert "notification_created" not in coordinator._event_listeners
-    remove()  # second removal is a no-op
-
-
-def test_normalize_notification_response_tuple_and_unknown(
-    hass, mock_api_client, mock_config_entry
-):
-    """Tuples are converted to lists; unknown types yield empty lists."""
-    coordinator = _system_coordinator(hass, mock_api_client, mock_config_entry)
-
-    assert coordinator._normalize_notification_response(("a", "b")) == ["a", "b"]
-    assert coordinator._normalize_notification_response(42) == []
-
-
-@pytest.mark.asyncio
-async def test_unread_notifications_fallback_to_get_notifications(
-    hass, mock_api_client, mock_config_entry
-):
-    """Without typed_get_notifications the client falls back to get_notifications."""
-    del mock_api_client.typed_get_notifications
-    mock_api_client.get_notifications = AsyncMock(
-        return_value=[{"id": "n1", "type": "UNREAD", "timestamp": "t"}]
-    )
-    coordinator = _system_coordinator(hass, mock_api_client, mock_config_entry)
-
-    result = await coordinator._async_get_unread_notifications()
-
-    assert result == [{"id": "n1", "type": "UNREAD", "timestamp": "t"}]
-    mock_api_client.get_notifications.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_unread_notifications_no_api_returns_empty(
-    hass, mock_api_client, mock_config_entry
-):
-    """A client without any notification list API yields an empty list."""
-    del mock_api_client.typed_get_notifications
-    del mock_api_client.get_notifications
-    coordinator = _system_coordinator(hass, mock_api_client, mock_config_entry)
-
-    assert await coordinator._async_get_unread_notifications() == []
-
-
-@pytest.mark.asyncio
-async def test_unread_notifications_api_error_raises(
-    hass, mock_api_client, mock_config_entry
-):
-    """API errors polling notifications propagate to the caller."""
-    mock_api_client.typed_get_notifications = AsyncMock(
-        side_effect=UnraidAPIError("boom")
-    )
-    coordinator = _system_coordinator(hass, mock_api_client, mock_config_entry)
-
-    with pytest.raises(UnraidAPIError):
-        await coordinator._async_get_unread_notifications()
-
-
 def test_storage_data_capacity_and_parity_properties() -> None:
     """parity_status and explicit boot are exposed via properties."""
     from unraid_api import UnraidArray
@@ -2600,69 +2489,6 @@ def test_storage_data_capacity_and_parity_properties() -> None:
     assert data.boot is flash
 
 
-def test_to_notification_event_data_invalid_payloads(
-    hass, mock_api_client, mock_config_entry
-):
-    """Notifications without id or timestamp yield no event data."""
-    convert = UnraidSystemCoordinator._to_notification_event_data
-
-    assert convert({"id": None, "timestamp": "t"}) is None
-    assert convert({"id": "n1", "timestamp": None}) is None
-    assert convert({"id": "n1", "timestamp": "t", "title": "x"}) is not None
-
-
-@pytest.mark.asyncio
-async def test_notification_processing_skips_invalid_records(
-    hass, mock_api_client, mock_config_entry
-):
-    """Records without id/timestamp or non-UNREAD types are skipped."""
-    mock_api_client.typed_get_notifications = AsyncMock(
-        return_value=[
-            {"id": None, "type": "UNREAD", "timestamp": "t"},
-            {"id": "archived", "type": "ARCHIVE", "timestamp": "t"},
-            {"id": "no-ts", "type": "UNREAD", "timestamp": None},
-        ]
-    )
-    coordinator = _system_coordinator(hass, mock_api_client, mock_config_entry)
-    coordinator._seen_ids_loaded = True
-    coordinator._notification_ids_baselined = True
-
-    await coordinator._async_process_notification_events()
-
-    assert coordinator._seen_notification_ids == set()
-
-
-@pytest.mark.asyncio
-async def test_notification_listener_exception_does_not_break_processing(
-    hass, mock_api_client, mock_config_entry
-):
-    """A raising listener is logged; remaining notifications still process."""
-    mock_api_client.typed_get_notifications = AsyncMock(
-        return_value=[
-            {"id": "n1", "type": "UNREAD", "timestamp": "2026-01-01T00:00:00"},
-            {"id": "n2", "type": "UNREAD", "timestamp": "2026-01-02T00:00:00"},
-        ]
-    )
-    coordinator = _system_coordinator(hass, mock_api_client, mock_config_entry)
-    coordinator._seen_ids_loaded = True
-    coordinator._notification_ids_baselined = True
-
-    received: list = []
-
-    def listener(event_data) -> None:
-        if event_data.notification_id == "n1":
-            msg = "listener bug"
-            raise RuntimeError(msg)
-        received.append(event_data.notification_id)
-
-    coordinator.async_add_event_listener(listener, "notification_created")
-    await coordinator._async_process_notification_events()
-
-    assert received == ["n2"]
-    # The notification is recorded as seen so working listeners are not re-spammed
-    assert coordinator._seen_notification_ids == {"n1", "n2"}
-
-
 @pytest.mark.asyncio
 async def test_system_update_tolerates_notification_processing_api_error(
     hass, mock_api_client, mock_config_entry
@@ -2672,7 +2498,6 @@ async def test_system_update_tolerates_notification_processing_api_error(
         side_effect=UnraidAPIError("boom")
     )
     coordinator = _system_coordinator(hass, mock_api_client, mock_config_entry)
-    coordinator._seen_ids_loaded = True
 
     data = await coordinator._async_update_data()
 
@@ -2686,7 +2511,6 @@ async def test_system_update_tolerates_notification_processing_crash(
     """Unexpected notification processing errors don't fail the update."""
     mock_api_client.typed_get_notifications = AsyncMock(side_effect=RuntimeError("bug"))
     coordinator = _system_coordinator(hass, mock_api_client, mock_config_entry)
-    coordinator._seen_ids_loaded = True
 
     data = await coordinator._async_update_data()
 
@@ -2905,3 +2729,177 @@ async def test_system_coordinator_query_optional_plugin_operations(
     )
     fallback = await coordinator._query_optional_plugin_operations()
     assert fallback is None
+
+
+@pytest.mark.parametrize(
+    ("api_version", "full"),
+    [
+        ("4.37.6", True),
+        ("4.38.0", True),
+        ("4.37.6+local", True),
+        ("4.37.5", False),
+        ("4.31.1", False),
+        (None, False),
+        ("", False),
+        ("invalid", False),
+        ("4.37.6rc1", False),
+    ],
+)
+async def test_temperature_metrics_selection(
+    hass, mock_api_client, mock_config_entry, api_version, full
+):
+    """Select the metrics query once from cached setup info without extra I/O."""
+    coordinator = UnraidSystemCoordinator(
+        hass,
+        mock_api_client,
+        "tower",
+        mock_config_entry,
+        make_server_info(api_version=api_version),
+    )
+    data = await coordinator._async_update_data()
+    selected = (
+        mock_api_client.get_system_metrics
+        if full
+        else mock_api_client.get_system_metrics_safe
+    )
+    unused = (
+        mock_api_client.get_system_metrics_safe
+        if full
+        else mock_api_client.get_system_metrics
+    )
+    selected.assert_awaited_once_with()
+    unused.assert_not_awaited()
+    mock_api_client.get_server_info.assert_not_awaited()
+    mock_api_client.get_version.assert_not_called()
+    mock_api_client.supports_standby_safe_temperature_metrics.assert_not_called()
+    assert data.metrics is selected.return_value
+    assert coordinator.update_interval == timedelta(seconds=30)
+
+
+@pytest.mark.parametrize("api_version", ["4.37.6", "4.31.1"])
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (UnraidAuthenticationError("auth"), ConfigEntryAuthFailed),
+        (UnraidConnectionError("connection"), UpdateFailed),
+        (UnraidTimeoutError("timeout"), UpdateFailed),
+        (UnraidAPIError("api"), UpdateFailed),
+        (RuntimeError("runtime"), UpdateFailed),
+    ],
+)
+async def test_temperature_metrics_errors(
+    hass, mock_api_client, mock_config_entry, api_version, error, expected
+):
+    """Both query modes preserve required-call errors without retrying another mode."""
+    coordinator = UnraidSystemCoordinator(
+        hass,
+        mock_api_client,
+        "tower",
+        mock_config_entry,
+        make_server_info(api_version=api_version),
+    )
+    full = api_version == "4.37.6"
+    selected = (
+        mock_api_client.get_system_metrics
+        if full
+        else mock_api_client.get_system_metrics_safe
+    )
+    unused = (
+        mock_api_client.get_system_metrics_safe
+        if full
+        else mock_api_client.get_system_metrics
+    )
+    selected.side_effect = error
+    with pytest.raises(expected):
+        await coordinator._async_update_data()
+    selected.assert_awaited_once_with()
+    unused.assert_not_awaited()
+    mock_api_client.typed_get_vms.assert_not_awaited()
+
+
+class _UnreachableError(UpdateFailed):
+    """Sentinel UpdateFailedUnreachable subclass for coordinator routing tests."""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        UnraidConnectionError("connection"),
+        UnraidTimeoutError("timeout"),
+        RuntimeError("session closed"),
+    ],
+)
+@pytest.mark.parametrize("kind", ["system", "storage", "infra"])
+async def test_coordinators_raise_update_failed_unreachable_on_outage(
+    hass: HomeAssistant,
+    mock_api_client: MagicMock,
+    mock_config_entry: MagicMock,
+    kind: str,
+    error: Exception,
+) -> None:
+    """Route connection, timeout, and runtime errors through UpdateFailedUnreachable."""
+    if kind == "system":
+        coordinator = _system_coordinator(hass, mock_api_client, mock_config_entry)
+        target: Any = mock_api_client.get_system_metrics_safe
+    elif kind == "storage":
+        coordinator = _storage_coordinator(hass, mock_api_client, mock_config_entry)
+        target = mock_api_client.typed_get_array
+    else:
+        coordinator = _infra_coordinator(hass, mock_api_client, mock_config_entry)
+        target = None
+
+    with patch(
+        "custom_components.unraid.coordinator.UpdateFailedUnreachable",
+        _UnreachableError,
+    ):
+        if kind == "infra":
+            with (
+                patch.object(
+                    coordinator, "_query_optional_services", side_effect=error
+                ),
+                pytest.raises(_UnreachableError, match="Connection error"),
+            ):
+                await coordinator._async_update_data()
+        else:
+            target.side_effect = error
+            with pytest.raises(_UnreachableError, match="Connection error"):
+                await coordinator._async_update_data()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["system", "storage", "infra"])
+async def test_coordinators_raise_plain_update_failed_on_api_error(
+    hass: HomeAssistant,
+    mock_api_client: MagicMock,
+    mock_config_entry: MagicMock,
+    kind: str,
+) -> None:
+    """Keep UnraidAPIError mapped to UpdateFailed, not UpdateFailedUnreachable."""
+    error = UnraidAPIError("api failure")
+    if kind == "system":
+        coordinator = _system_coordinator(hass, mock_api_client, mock_config_entry)
+        mock_api_client.get_system_metrics_safe.side_effect = error
+    elif kind == "storage":
+        coordinator = _storage_coordinator(hass, mock_api_client, mock_config_entry)
+        mock_api_client.typed_get_array.side_effect = error
+    else:
+        coordinator = _infra_coordinator(hass, mock_api_client, mock_config_entry)
+
+    with patch(
+        "custom_components.unraid.coordinator.UpdateFailedUnreachable",
+        _UnreachableError,
+    ):
+        if kind == "infra":
+            with (
+                patch.object(
+                    coordinator, "_query_optional_services", side_effect=error
+                ),
+                pytest.raises(UpdateFailed, match="API error") as exc_info,
+            ):
+                await coordinator._async_update_data()
+        else:
+            with pytest.raises(UpdateFailed, match="API error") as exc_info:
+                await coordinator._async_update_data()
+
+    assert not isinstance(exc_info.value, _UnreachableError)

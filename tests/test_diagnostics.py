@@ -7,7 +7,9 @@ from datetime import datetime
 from unittest.mock import MagicMock
 
 import pytest
+from unraid_api.models import ParityCheck, Vars, VmDomain
 
+from custom_components.unraid.array_operation import ArrayOperation
 from custom_components.unraid.diagnostics import async_get_config_entry_diagnostics
 from tests.conftest import make_infra_data, make_storage_data, make_system_data
 
@@ -83,6 +85,37 @@ async def test_diagnostics_with_full_data(mock_hass, mock_config_entry):
     assert result["storage_coordinator"]["last_update_success"] is True
     assert result["infra_coordinator"]["last_update_success"] is True
     assert "entity_counts" in result
+
+
+async def test_diagnostics_array_operation_fields(
+    mock_hass: MagicMock, mock_config_entry: MagicMock
+) -> None:
+    """Export only allowlisted operation data and keep server redaction."""
+    parity = ParityCheck(status="PAUSED", progress=0)
+    data = make_storage_data()
+    data.array = data.array.model_copy(update={"parityCheckStatus": parity})
+    data.operation = ArrayOperation.from_snapshot(
+        Vars(
+            mdResyncAction="recon D8", mdResyncPos="3", mdResync=18, mdState="STARTED"
+        ),
+        parity,
+    )
+    mock_config_entry.runtime_data.storage_coordinator = MagicMock(data=data)
+    result = await async_get_config_entry_diagnostics(mock_hass, mock_config_entry)
+
+    assert result["storage_coordinator"]["array_operation"] == {
+        "kind": "data_rebuild",
+        "action": "recon D8",
+        "paused": True,
+        "progress": 0,
+        "md_resync_pos": "3",
+        "md_resync": 18,
+        "md_state": "STARTED",
+        "parity_status": "PAUSED",
+        "parity_progress": 0,
+    }
+    assert result["server_info"]["hostname"] == "**REDACTED**"
+    assert result["server_info"]["uuid"] == "**REDACTED**"
 
 
 @pytest.mark.asyncio
@@ -251,3 +284,46 @@ async def test_diagnostics_entity_counts_with_data(mock_hass):
     assert counts["shares"] == len(storage_coordinator.data.shares)
     assert "has_boot" in counts
     assert "plugins" in counts
+
+
+@pytest.mark.parametrize("uuid", [None, "", "private-vm-uuid"])
+async def test_diagnostics_vm_uuid_redaction(mock_hass, mock_config_entry, uuid):
+    """Include VM summaries, redacting UUIDs recursively only when present."""
+    coordinator = MagicMock()
+    coordinator.last_update_success = True
+    coordinator.last_update_success_time = None
+    coordinator.data = make_system_data(
+        vms=[VmDomain(id="vm:1", name="Ubuntu", state="RUNNING", uuid=uuid)]
+    )
+    mock_config_entry.runtime_data.system_coordinator = coordinator
+    result = await async_get_config_entry_diagnostics(mock_hass, mock_config_entry)
+    vm = result["system_coordinator"]["vms"][0]
+    assert vm["name"] == "Ubuntu"
+    assert vm["state"] == "RUNNING"
+    assert ("uuid" in vm) is bool(uuid)
+    if uuid:
+        assert vm["uuid"] == "**REDACTED**"
+        assert uuid not in str(result)
+
+
+async def test_diagnostics_vm_summary_without_data(mock_hass, mock_config_entry):
+    """An unavailable coordinator has an empty VM summary."""
+    result = await async_get_config_entry_diagnostics(mock_hass, mock_config_entry)
+    assert result["system_coordinator"]["vms"] == []
+
+
+def test_diagnostics_redaction_constants() -> None:
+    """TO_REDACT and ISSUE_KEYS_TO_REDACT cover sensitive identifiers."""
+    from homeassistant.const import CONF_API_KEY, CONF_HOST
+
+    from custom_components.unraid.diagnostics import ISSUE_KEYS_TO_REDACT, TO_REDACT
+
+    assert {CONF_API_KEY, CONF_HOST, "hostname", "uuid"} <= ISSUE_KEYS_TO_REDACT
+    assert {
+        CONF_API_KEY,
+        CONF_HOST,
+        "hostname",
+        "lan_ip",
+        "serial_number",
+        "uuid",
+    } <= TO_REDACT

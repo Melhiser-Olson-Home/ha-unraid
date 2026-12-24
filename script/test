@@ -64,10 +64,29 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-# Check if pytest is available
-if ! python -c "import pytest" 2>/dev/null; then
-    log_info "pytest not found. Installing test dependencies..."
-    uv pip install -e ".[test]"
+# The current distribution must supply the shared pytest_homeassistant module.
+has_distribution() {
+    python -c 'from importlib.metadata import version; import sys; version(sys.argv[1])' "$1" >/dev/null 2>&1
+}
+
+bootstrap_tests=false
+if ! has_distribution pytest-homeassistant ||
+    ! python -c 'import pytest_homeassistant' >/dev/null 2>&1; then
+    python "$SCRIPT_DIR/check_test_baseline.py"
+    bootstrap_tests=true
+fi
+for retired_plugin in pytest-homeassistant-custom-component pytest-home-assistant; do
+    if has_distribution "$retired_plugin"; then
+        if [[ "$bootstrap_tests" == false ]]; then
+            python "$SCRIPT_DIR/check_test_baseline.py"
+        fi
+        uv pip uninstall "$retired_plugin"
+        bootstrap_tests=true
+    fi
+done
+if [[ "$bootstrap_tests" == true ]]; then
+    log_info "Installing the current Home Assistant test dependencies..."
+    uv pip install --reinstall-package pytest-homeassistant -e ".[test]"
 fi
 
 # Ensure cleanup runs even when tests fail (set -e would exit before cleanup)

@@ -27,6 +27,7 @@ concurrency:
 
 jobs:
   validate-template-and-issues:
+    timeout-minutes: 10
     name: PR Governance
     if: "!endsWith(github.event.pull_request.user.login, '[bot]')"
 
@@ -370,8 +371,11 @@ jobs:
       needs.validate-template-and-issues.result != 'skipped' &&
       needs.validate-template-and-issues.result != 'cancelled' &&
       needs.validate-template-and-issues.outputs.skipped != 'draft'
-    permissions: {}
-    uses: tinkerologie/.github/.github/workflows/governance-report.yml@13a80ae8683378c7e811b4f902aa1aabd6cebb6e # v1.4.3
+    permissions:
+      issues: write
+      pull-requests: write
+      checks: read
+    uses: tinkerologie/.github/.github/workflows/governance-report.yml@4739aac8ff1f0b714c19d4a2c04d23d863cb2d0d # shared governance
     with:
       pr-number: ${{ github.event.pull_request.number }}
       result: ${{ needs.validate-template-and-issues.result }}

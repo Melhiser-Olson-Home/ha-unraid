@@ -11,9 +11,7 @@ from custom_components.unraid.button import (
     CheckContainerUpdatesButton,
     ClearDiskStatisticsButton,
     DeleteAllArchivedNotificationsButton,
-    DockerContainerPauseButton,
     DockerContainerRestartButton,
-    DockerContainerUnpauseButton,
     ParityCheckPauseButton,
     ParityCheckResumeButton,
     ParityCheckStartCorrectionButton,
@@ -26,6 +24,8 @@ from custom_components.unraid.button import (
     VMResumeButton,
     async_setup_entry,
 )
+from custom_components.unraid.docker_entities import DockerEntityLifecycle
+from custom_components.unraid.vm_entities import VmEntityLifecycle
 
 # =============================================================================
 # Fixtures
@@ -47,8 +47,6 @@ def mock_coordinator():
         return_value={"parityCheck": {"resume": True}}
     )
     coordinator.async_restart_container = AsyncMock()
-    coordinator.async_pause_container = AsyncMock()
-    coordinator.async_unpause_container = AsyncMock()
     coordinator.async_force_stop_vm = AsyncMock()
     coordinator.async_reboot_vm = AsyncMock()
     coordinator.async_pause_vm = AsyncMock()
@@ -411,110 +409,6 @@ async def test_docker_restart_button_error_on_start(
     assert exc_info.value.translation_key == "container_restart_failed"
 
 
-@pytest.mark.parametrize(
-    ("button_cls", "action", "translation_key", "method"),
-    [
-        (
-            DockerContainerPauseButton,
-            "pause",
-            "docker_container_pause",
-            "async_pause_container",
-        ),
-        (
-            DockerContainerUnpauseButton,
-            "unpause",
-            "docker_container_unpause",
-            "async_unpause_container",
-        ),
-    ],
-)
-async def test_docker_pause_buttons(
-    mock_coordinator,
-    mock_server_info,
-    mock_container,
-    button_cls,
-    action,
-    translation_key,
-    method,
-):
-    """Pause/unpause buttons call the coordinator and refresh Docker state."""
-    mock_coordinator.data = None
-    button = button_cls(
-        coordinator=mock_coordinator,
-        server_uuid="test-uuid",
-        server_name="Test Server",
-        container=mock_container,
-        server_info=mock_server_info,
-    )
-    assert button.unique_id == f"test-uuid_container_{action}_plex"
-    assert button.translation_key == translation_key
-    assert button.entity_registry_enabled_default is False
-    assert button.translation_placeholders == {"name": "plex"}
-
-    await button.async_press()
-
-    getattr(mock_coordinator, method).assert_called_once_with("abc123")
-    mock_coordinator.async_request_docker_refresh.assert_awaited_once()
-
-
-@pytest.mark.parametrize(
-    ("button_cls", "method", "translation_key"),
-    [
-        (DockerContainerPauseButton, "async_pause_container", "container_pause_failed"),
-        (
-            DockerContainerUnpauseButton,
-            "async_unpause_container",
-            "container_unpause_failed",
-        ),
-    ],
-)
-async def test_docker_pause_buttons_error(
-    mock_coordinator,
-    mock_server_info,
-    mock_container,
-    button_cls,
-    method,
-    translation_key,
-):
-    """Pause/unpause failures raise a translated HomeAssistantError."""
-    mock_coordinator.data = None
-    setattr(mock_coordinator, method, AsyncMock(side_effect=UnraidAPIError("nope")))
-    button = button_cls(
-        coordinator=mock_coordinator,
-        server_uuid="test-uuid",
-        server_name="Test Server",
-        container=mock_container,
-        server_info=mock_server_info,
-    )
-
-    with pytest.raises(HomeAssistantError) as exc_info:
-        await button.async_press()
-
-    assert exc_info.value.translation_key == translation_key
-    mock_coordinator.async_request_docker_refresh.assert_not_awaited()
-
-
-async def test_docker_pause_button_resolves_current_id(
-    mock_coordinator, mock_server_info, mock_container
-):
-    """A recreated container's new ID is used, found by name."""
-    recreated = MagicMock()
-    recreated.name = "/plex"
-    recreated.id = "new-id"
-    mock_coordinator.data = MagicMock(containers=[recreated])
-    button = DockerContainerPauseButton(
-        coordinator=mock_coordinator,
-        server_uuid="test-uuid",
-        server_name="Test Server",
-        container=mock_container,
-        server_info=mock_server_info,
-    )
-
-    await button.async_press()
-
-    mock_coordinator.async_pause_container.assert_called_once_with("new-id")
-
-
 @pytest.mark.asyncio
 async def test_setup_entry_creates_container_restart_buttons(hass):
     """Test that setup creates restart buttons for Docker containers."""
@@ -529,6 +423,7 @@ async def test_setup_entry_creates_container_restart_buttons(hass):
     container2.id = "def456"
 
     system_coordinator = MagicMock()
+    system_coordinator.docker_entities = DockerEntityLifecycle()
     system_coordinator.data = MagicMock()
     system_coordinator.data.containers = [container1, container2]
     system_coordinator.data.vms = []
@@ -554,12 +449,10 @@ async def test_setup_entry_creates_container_restart_buttons(hass):
 
     await async_setup_entry(hass, mock_entry, capture_entities)
 
-    # 3 parity + 3 notification + 2 containers * 3 buttons + 2 docker update = 14
+    # 3 parity + 3 notification + 6 container actions + 2 Docker update = 14
     assert len(entities) == 14
     entity_types = [type(e).__name__ for e in entities]
     assert entity_types.count("DockerContainerRestartButton") == 2
-    assert entity_types.count("DockerContainerPauseButton") == 2
-    assert entity_types.count("DockerContainerUnpauseButton") == 2
     assert entity_types.count("CheckContainerUpdatesButton") == 1
     assert entity_types.count("UpdateAllContainersButton") == 1
 
@@ -931,6 +824,7 @@ async def test_setup_entry_creates_vm_buttons(hass):
     system_coordinator.data = MagicMock()
     system_coordinator.data.containers = []
     system_coordinator.data.vms = [vm1, vm2]
+    system_coordinator.vm_entities = VmEntityLifecycle()
 
     runtime_data = MagicMock()
     runtime_data.api_client = mock_api
@@ -977,9 +871,11 @@ async def test_setup_entry_creates_container_and_vm_buttons(hass):
     vm.id = "vm-001"
 
     system_coordinator = MagicMock()
+    system_coordinator.docker_entities = DockerEntityLifecycle()
     system_coordinator.data = MagicMock()
     system_coordinator.data.containers = [container]
     system_coordinator.data.vms = [vm]
+    system_coordinator.vm_entities = VmEntityLifecycle()
 
     runtime_data = MagicMock()
     runtime_data.api_client = mock_api
@@ -1000,7 +896,7 @@ async def test_setup_entry_creates_container_and_vm_buttons(hass):
 
     await async_setup_entry(hass, mock_entry, capture_entities)
 
-    # 3 parity + 3 notification + 1 container * 3 buttons + 2 docker update
+    # 3 parity + 3 notification + 3 container actions + 2 Docker update
     # + 1 VM * 5 buttons = 16
     assert len(entities) == 16
     entity_types = [type(e).__name__ for e in entities]
@@ -1328,3 +1224,155 @@ async def test_clear_disk_statistics_button_error(mock_coordinator, mock_server_
     with pytest.raises(HomeAssistantError) as exc_info:
         await button.async_press()
     assert exc_info.value.translation_key == "clear_disk_stats_failed"
+
+
+@pytest.mark.parametrize("action", ["pause", "unpause"])
+@pytest.mark.parametrize(
+    ("state", "data_present", "container_present", "query_ok", "last_ok"),
+    [
+        ("RUNNING", True, True, True, True),
+        ("paused", True, True, True, True),
+        ("EXITED", True, True, True, True),
+        (None, True, True, True, True),
+        ("RUNNING", False, True, True, True),
+        ("PAUSED", True, False, True, True),
+        ("RUNNING", True, True, False, True),
+        ("PAUSED", True, True, True, False),
+    ],
+)
+async def test_container_pause_availability_and_invalid_press(
+    mock_coordinator,
+    action,
+    state,
+    data_present,
+    container_present,
+    query_ok,
+    last_ok,
+):
+    """Only current valid state can authorize a pause/unpause mutation."""
+    from unraid_api.models import DockerContainer
+
+    from custom_components.unraid import button as platform
+    from tests.conftest import make_system_data
+
+    container = DockerContainer(id="ct:old", name="/plex", state=state)
+    mock_coordinator.data = (
+        make_system_data(containers=[container] if container_present else [])
+        if data_present
+        else None
+    )
+    mock_coordinator.optional_query_status = {"containers": query_ok}
+    mock_coordinator.last_update_success = last_ok
+    mock_coordinator.async_pause_container = AsyncMock()
+    mock_coordinator.async_unpause_container = AsyncMock()
+    cls = getattr(
+        platform,
+        "DockerContainerPauseButton"
+        if action == "pause"
+        else "DockerContainerUnpauseButton",
+    )
+    button = cls(mock_coordinator, "test-uuid", "Test Server", container)
+    expected = bool(
+        data_present
+        and container_present
+        and query_ok
+        and last_ok
+        and (state or "").upper() == ("RUNNING" if action == "pause" else "PAUSED")
+    )
+    assert button.available is expected
+    assert button.unique_id == f"test-uuid_container_{action}_plex"
+    assert button.translation_key == f"docker_container_{action}"
+    assert button.entity_registry_enabled_default is False
+    assert button.translation_placeholders == {"name": "plex"}
+    assert button.extra_state_attributes == {"container_name": "plex"}
+    assert button.device_info is not None
+    if not expected:
+        with pytest.raises(HomeAssistantError) as error:
+            await button.async_press()
+        assert error.value.translation_key == "container_action_unavailable"
+        mock_coordinator.async_pause_container.assert_not_awaited()
+        mock_coordinator.async_unpause_container.assert_not_awaited()
+        mock_coordinator.async_request_docker_refresh.assert_not_awaited()
+
+
+@pytest.mark.parametrize("action", ["pause", "unpause"])
+@pytest.mark.parametrize("api_error", [False, True])
+async def test_container_pause_current_id_and_api_errors(
+    mock_coordinator, action, api_error
+):
+    """Recreation retains identity and dispatches only the current container ID."""
+    from unraid_api.models import DockerContainer
+
+    from custom_components.unraid import button as platform
+    from tests.conftest import make_system_data
+
+    state = "RUNNING" if action == "pause" else "PAUSED"
+    old = DockerContainer(id="ct:old", name="/plex", state=state)
+    current = DockerContainer(id="ct:new", name="/plex", state=state)
+    mock_coordinator.data = make_system_data(containers=[current])
+    mock_coordinator.optional_query_status = {"containers": True}
+    method = AsyncMock(
+        side_effect=UnraidAPIError("test failure") if api_error else None
+    )
+    setattr(mock_coordinator, f"async_{action}_container", method)
+    cls = getattr(
+        platform,
+        "DockerContainerPauseButton"
+        if action == "pause"
+        else "DockerContainerUnpauseButton",
+    )
+    button = cls(mock_coordinator, "test-uuid", "Test Server", old)
+    if api_error:
+        with pytest.raises(HomeAssistantError) as error:
+            await button.async_press()
+        assert error.value.translation_key == f"container_{action}_failed"
+        assert error.value.translation_placeholders == {
+            "name": "plex",
+            "error": "test failure",
+        }
+        assert isinstance(error.value.__cause__, UnraidAPIError)
+        mock_coordinator.async_request_docker_refresh.assert_not_awaited()
+    else:
+        await button.async_press()
+        mock_coordinator.async_request_docker_refresh.assert_awaited_once()
+    method.assert_awaited_once_with("ct:new")
+    assert button.unique_id == f"test-uuid_container_{action}_plex"
+
+
+async def test_pause_buttons_discovered_after_setup(hass) -> None:
+    """Containers arriving later get all controls exactly once with stable IDs."""
+    from unraid_api.models import DockerContainer
+
+    from tests.conftest import make_storage_data, make_system_data
+
+    coordinator = MagicMock()
+    coordinator.docker_entities = DockerEntityLifecycle()
+    coordinator.data = make_system_data()
+    coordinator.last_update_success = True
+    coordinator.optional_query_status = {"containers": True}
+    listeners = []
+    coordinator.async_add_listener.side_effect = lambda callback: (
+        listeners.append(callback) or MagicMock()
+    )
+    entry = MagicMock()
+    entry.data = {"host": "tower"}
+    entry.runtime_data.system_coordinator = coordinator
+    entry.runtime_data.storage_coordinator.data = make_storage_data()
+    entry.runtime_data.server_info = {"uuid": "test-uuid", "name": "tower"}
+    entities = []
+    await async_setup_entry(hass, entry, entities.extend)
+    assert not any(type(e).__name__.startswith("DockerContainer") for e in entities)
+    coordinator.data = make_system_data(
+        containers=[DockerContainer(id="new", name="/plex", state="RUNNING")]
+    )
+    for listener in listeners:
+        listener()
+    for action in ("restart", "pause", "unpause"):
+        matches = [
+            e for e in entities if e.unique_id == f"test-uuid_container_{action}_plex"
+        ]
+        assert len(matches) == 1
+    count = len(entities)
+    for listener in listeners:
+        listener()
+    assert len(entities) == count

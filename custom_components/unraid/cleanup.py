@@ -16,6 +16,10 @@ Design principles
 * **Empty-category guard** — an empty resource list caused by a failed
   optional query or initial startup window must not trigger a whole-category
   prune when registered entities exist.
+* **Stopped-array guard** — shares exist only while the array is started, so
+  share entities are kept while the array is in a different state.
+* **Telemetry retention** — missing hardware temperature samples do not prove
+  removal of a hardware sensor; its entity is retained through these gaps.
 * **Device cleanup** — after entity removal, any HA device that has lost all
   its entities is also removed from the device registry.
 """
@@ -23,23 +27,49 @@ Design principles
 from __future__ import annotations
 
 import logging
-import re
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
 
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 
+from .const import ARRAY_STATE_STARTED, DOMAIN
 from .coordinator import UnraidStorageData, UnraidSystemData
+from .docker_entities import DockerEntityKind
+from .monitoring import (
+    NETWORK_METRICS_RESOURCE_ID_RE,
+    is_docker_resource_id,
+    is_network_resource_id,
+    is_vm_resource_id,
+)
+from .vm_entities import VmEntityKind
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from homeassistant.config_entries import ConfigEntry
     from homeassistant.core import HomeAssistant
 
     from .coordinator import (
         UnraidStorageCoordinator,
         UnraidSystemCoordinator,
     )
+    from .docker_entities import DockerEntityLifecycle
+    from .entity_lifecycle import RegistryKey
+    from .monitoring import MonitoringOption
+    from .vm_entities import VmEntityLifecycle
 
 _LOGGER = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class _InventoryObservation:
+    """Registry identities from one successful resource inventory."""
+
+    lifecycle: DockerEntityLifecycle | VmEntityLifecycle
+    present: set[RegistryKey]
+    matches: Callable[[str, str], bool]
+
 
 # ---------------------------------------------------------------------------
 # Transient-absence grace period
@@ -59,6 +89,15 @@ _MISSING_STREAK_THRESHOLD: Final = 3
 # registered.
 _missing_streaks: dict[str, int] = {}
 
+# Storage snapshot that last increased the counter of each storage resource.
+# Cleanup also runs after each system refresh, which is more frequent than a
+# storage refresh. A storage snapshot shows a missing resource only once, so
+# it must increase the counter only once. Entries are dropped with the counter.
+_missing_snapshots: dict[str, object] = {}
+
+# Resource-id prefixes of entities whose resources come from storage data.
+_STORAGE_RESOURCE_ID_PREFIXES: Final[tuple[str, ...]] = ("disk_", "share_")
+
 # ---------------------------------------------------------------------------
 # Dynamic-resource prefix detection
 # ---------------------------------------------------------------------------
@@ -67,49 +106,14 @@ _missing_streaks: dict[str, int] = {}
 # entities — i.e. every entity with one of these prefixes is bound to a live
 # resource that may be removed.
 #
-# "container_switch_" and "container_restart_" are specific enough to avoid
-# colliding with the static "container_updates_count" resource id.
 # "disk_" covers all disk entities (disk_id_temp, disk_health_id, disk_spin_id).
 # "share_" covers all share usage sensors.
 # "ups_" covers all UPS sensor/binary_sensor entities.
-# "temp_" covers per-hardware-temperature-sensor entities (not "temperature_average").
+# Hardware temperature entities are retained: telemetry is not hardware inventory.
 _DYNAMIC_RESOURCE_ID_PREFIXES: Final[tuple[str, ...]] = (
-    "container_switch_",  # per-container switch
-    "container_autostart_",  # per-container autostart switch
-    "container_restart_",  # per-container restart button
-    "container_pause_",  # per-container pause button
-    "container_unpause_",  # per-container unpause button
-    "container_update_",  # per-container update entity (update platform)
-    "vm_switch_",  # per-VM switch
-    "vm_status_",  # per-VM status sensor
-    "vm_force_stop_",  # per-VM force-stop button
-    "vm_reboot_",  # per-VM reboot button
-    "vm_pause_",  # per-VM pause button
-    "vm_resume_",  # per-VM resume button
-    "vm_reset_",  # per-VM reset button
     "disk_",  # all disk entities (all disk types and metrics)
     "share_",  # per-share usage sensor
     "ups_",  # all UPS sensor / binary_sensor entities
-    "temp_",  # per-hardware-temperature-sensor entity
-)
-
-# Static resource ids that start with "container_" (and must not be cleaned up)
-_STATIC_CONTAINER_RESOURCE_IDS: Final[frozenset[str]] = frozenset(
-    {"container_updates_count"}
-)
-
-# Static resource ids that start with "network_" (and must not be cleaned up)
-_STATIC_NETWORK_RESOURCE_IDS: Final[frozenset[str]] = frozenset({"network_access"})
-
-# Network-metrics throughput sensors use resource_id = "network_{name}_{rx|tx}".
-_NETWORK_METRICS_RESOURCE_ID_RE: Final = re.compile(
-    r"^network_(?P<name>.+?)_(?:rx|tx)$"
-)
-
-# Network-interface state/speed/ip entities use "network_{name}_{link|speed|ip}".
-# This pattern distinguishes them from the static "network_access" sensor.
-_NETWORK_INTERFACE_RESOURCE_ID_RE: Final = re.compile(
-    r"^network_(?P<name>.+?)_(?:link|speed|ip)$"
 )
 
 
@@ -127,84 +131,48 @@ def _is_dynamic_resource_id(resource_id: str) -> bool:
 
     # Per-container stats/update sensors: container_{name}_{cpu|memory|...}
     # Only those NOT in the static allow-list count as dynamic.
-    if (
-        resource_id.startswith("container_")
-        and resource_id not in _STATIC_CONTAINER_RESOURCE_IDS
-    ):
+    if is_docker_resource_id(resource_id) or is_vm_resource_id(resource_id):
         return True
 
     # Network-interface throughput and state sensors
     # Only those NOT in the static allow-list count as dynamic.
-    return (
-        resource_id.startswith("network_")
-        and resource_id not in _STATIC_NETWORK_RESOURCE_IDS
-        and bool(
-            _NETWORK_METRICS_RESOURCE_ID_RE.match(resource_id)
-            or _NETWORK_INTERFACE_RESOURCE_ID_RE.match(resource_id)
-        )
-    )
+    return is_network_resource_id(resource_id)
 
 
 def _get_dynamic_resource_category(resource_id: str) -> str | None:
     """Return the resource category for dynamic entities, or None."""
-    if (
-        resource_id.startswith("container_")
-        and resource_id not in _STATIC_CONTAINER_RESOURCE_IDS
-    ):
+    if is_docker_resource_id(resource_id):
         return "containers"
-    if resource_id.startswith("vm_"):
+    if is_vm_resource_id(resource_id):
         return "vms"
     if resource_id.startswith(("ups_", "share_")):
         return "ups_devices" if resource_id.startswith("ups_") else "shares"
-    if (
-        resource_id.startswith("network_")
-        and resource_id not in _STATIC_NETWORK_RESOURCE_IDS
-    ):
-        if bool(_NETWORK_METRICS_RESOURCE_ID_RE.match(resource_id)):
+    if is_network_resource_id(resource_id):
+        if NETWORK_METRICS_RESOURCE_ID_RE.match(resource_id):
             return "network_metrics"
-        if bool(_NETWORK_INTERFACE_RESOURCE_ID_RE.match(resource_id)):
-            return "network_interfaces"
+        return "network_interfaces"
     return None
 
 
 def _build_system_dynamic_unique_ids(
     pfx: str,
     sys_data: UnraidSystemData,
+    *,
+    include_inventories: bool,
 ) -> set[str]:
     """Return dynamic unique_ids from system coordinator data."""
     expected: set[str] = set()
 
-    for container in sys_data.containers or []:
-        name = container.name.lstrip("/")
-        expected.update(
-            {
-                f"{pfx}container_switch_{name}",
-                f"{pfx}container_autostart_{name}",
-                f"{pfx}container_restart_{name}",
-                f"{pfx}container_pause_{name}",
-                f"{pfx}container_unpause_{name}",
-                f"{pfx}container_{name}_cpu",
-                f"{pfx}container_{name}_memory",
-                f"{pfx}container_{name}_memory_pct",
-                f"{pfx}container_{name}_memory_used",
-                f"{pfx}container_{name}_memory_limit",
-                f"{pfx}container_{name}_update",
-                f"{pfx}container_update_{name}",
-            }
-        )
+    if include_inventories:
+        for container in sys_data.containers or []:
+            expected.update(
+                f"{pfx}{kind.resource_id(container.name)}" for kind in DockerEntityKind
+            )
 
-    for vm in sys_data.vms or []:
-        expected.update(
-            {
-                f"{pfx}vm_switch_{vm.name}",
-                f"{pfx}vm_status_{vm.name}",
-                f"{pfx}vm_force_stop_{vm.name}",
-                f"{pfx}vm_reboot_{vm.name}",
-                f"{pfx}vm_pause_{vm.name}",
-                f"{pfx}vm_resume_{vm.name}",
-                f"{pfx}vm_reset_{vm.name}",
-            }
-        )
+        for vm in sys_data.vms or []:
+            expected.update(
+                f"{pfx}{kind.resource_id(vm.name)}" for kind in VmEntityKind
+            )
 
     for ups in sys_data.ups_devices or []:
         for suffix in (
@@ -221,13 +189,6 @@ def _build_system_dynamic_unique_ids(
         ):
             expected.add(f"{pfx}ups_{ups.id}_{suffix}")
 
-    for sensor in (
-        sys_data.metrics.temperature.sensors
-        if (sys_data.metrics and sys_data.metrics.temperature is not None)
-        else []
-    ):
-        expected.add(f"{pfx}temp_{sensor.id}")
-
     for iface in sys_data.network_metrics or []:
         if iface.name is not None:
             expected.update(
@@ -237,13 +198,13 @@ def _build_system_dynamic_unique_ids(
                 }
             )
 
-    for iface in sys_data.network_interfaces or []:
-        if iface.name is not None:
+    for net_iface in sys_data.network_interfaces or []:
+        if net_iface.name is not None:
             expected.update(
                 {
-                    f"{pfx}network_{iface.name}_link",
-                    f"{pfx}network_{iface.name}_speed",
-                    f"{pfx}network_{iface.name}_ip",
+                    f"{pfx}network_{net_iface.name}_link",
+                    f"{pfx}network_{net_iface.name}_speed",
+                    f"{pfx}network_{net_iface.name}_ip",
                 }
             )
 
@@ -272,6 +233,7 @@ def _build_storage_dynamic_unique_ids(
                 f"{pfx}disk_{disk.id}_usage",
                 f"{pfx}disk_health_{disk.id}",
                 f"{pfx}disk_spin_{disk.id}",
+                f"{pfx}disk_spin_status_{disk.id}",
                 f"{pfx}disk_{disk.id}_clear_statistics",
             }
         )
@@ -292,6 +254,8 @@ def build_expected_dynamic_unique_ids(
     server_uuid: str,
     sys_data: UnraidSystemData,
     stor_data: UnraidStorageData,
+    *,
+    include_inventories: bool = True,
 ) -> frozenset[str]:
     """
     Return every unique_id that *should* exist for dynamic resources.
@@ -300,6 +264,7 @@ def build_expected_dynamic_unique_ids(
         server_uuid: The Unraid server UUID used as the unique_id prefix.
         sys_data:    Latest snapshot from the system coordinator.
         stor_data:   Latest snapshot from the storage coordinator.
+        include_inventories: Include containers and VMs.
 
     Returns:
         Frozenset of ``"{server_uuid}_{resource_id}"`` strings for all dynamic
@@ -307,7 +272,9 @@ def build_expected_dynamic_unique_ids(
 
     """
     pfx = f"{server_uuid}_"
-    expected = _build_system_dynamic_unique_ids(pfx, sys_data)
+    expected = _build_system_dynamic_unique_ids(
+        pfx, sys_data, include_inventories=include_inventories
+    )
     expected.update(_build_storage_dynamic_unique_ids(pfx, stor_data))
     return frozenset(expected)
 
@@ -317,12 +284,66 @@ def build_expected_dynamic_unique_ids(
 # ---------------------------------------------------------------------------
 
 
+def _count_missing(uid: str, snapshot: object) -> int:
+    """
+    Increase and return the missing counter of *uid*.
+
+    If *snapshot* is not None, it is the data that shows the resource is
+    missing. The counter increases only once for each snapshot.
+    """
+    if snapshot is not None:
+        if _missing_snapshots.get(uid) is snapshot:
+            return _missing_streaks.get(uid, 0)
+        _missing_snapshots[uid] = snapshot
+    streak = _missing_streaks.get(uid, 0) + 1
+    _missing_streaks[uid] = streak
+    return streak
+
+
+def _forget_missing(uid: str) -> None:
+    """Drop the missing counter and counted snapshot of *uid*."""
+    _missing_streaks.pop(uid, None)
+    _missing_snapshots.pop(uid, None)
+
+
+def _keep_category(
+    category: str | None,
+    *,
+    entry_id: str,
+    failed_categories: set[str],
+    inactive_categories: frozenset[str],
+    skipped_categories: set[str],
+) -> bool:
+    """Return True if this refresh cannot show that the category lost resources."""
+    if category is None:
+        return False
+    if category in inactive_categories:
+        # The resources cannot exist in the current server state, so their
+        # absence does not show a removal. Cleanup then resets the counter.
+        return True
+    if category not in failed_categories:
+        return False
+    if category not in skipped_categories:
+        _LOGGER.info(
+            "Skipping %s entity cleanup for entry %s: query for %s failed",
+            category,
+            entry_id,
+            category,
+        )
+        skipped_categories.add(category)
+    return True
+
+
 def _collect_stale_dynamic_entities(
     entry_id: str,
     server_uuid_prefix: str,
     registered: list[er.RegistryEntry],
     expected: frozenset[str],
     failed_categories: set[str],
+    observations: dict[str, _InventoryObservation],
+    storage_ready: bool,
+    inactive_categories: frozenset[str] = frozenset(),
+    storage_snapshot: object = None,
 ) -> tuple[list[er.RegistryEntry], set[str]]:
     """Inspect registered entities and collect candidates for removal."""
     orphans: list[er.RegistryEntry] = []
@@ -342,15 +363,28 @@ def _collect_stale_dynamic_entities(
             continue
 
         category = _get_dynamic_resource_category(resource_id)
-        if category and category in failed_categories:
-            if category not in skipped_categories:
-                _LOGGER.info(
-                    "Skipping %s entity cleanup for entry %s: query for %s failed",
-                    category,
-                    entry_id,
-                    category,
-                )
-                skipped_categories.add(category)
+        if category in ("containers", "vms"):
+            observation = observations.get(category)
+            platform = entity_entry.entity_id.partition(".")[0]
+            if observation is None or not observation.matches(resource_id, platform):
+                continue
+            lifecycle = observation.lifecycle
+            key = (platform, uid)
+            if key in observation.present:
+                lifecycle.entity_seen(key)
+            elif storage_ready and lifecycle.is_stale(key, _MISSING_STREAK_THRESHOLD):
+                orphans.append(entity_entry)
+            continue
+        if not storage_ready:
+            continue
+
+        if _keep_category(
+            category,
+            entry_id=entry_id,
+            failed_categories=failed_categories,
+            inactive_categories=inactive_categories,
+            skipped_categories=skipped_categories,
+        ):
             present_uids.add(uid)
             continue
 
@@ -361,8 +395,12 @@ def _collect_stale_dynamic_entities(
         # Dynamic entity whose resource is absent from this refresh. Only
         # remove it after it has been missing for several consecutive
         # successful refreshes, so a transient API gap does not delete it.
-        streak = _missing_streaks.get(uid, 0) + 1
-        _missing_streaks[uid] = streak
+        streak = _count_missing(
+            uid,
+            storage_snapshot
+            if resource_id.startswith(_STORAGE_RESOURCE_ID_PREFIXES)
+            else None,
+        )
         if streak < _MISSING_STREAK_THRESHOLD:
             _LOGGER.debug(
                 "Entity %s (unique_id=%s) missing for %d consecutive refresh(es) "
@@ -377,6 +415,83 @@ def _collect_stale_dynamic_entities(
         orphans.append(entity_entry)
 
     return orphans, present_uids
+
+
+def _collect_inventory_observations(
+    system_coordinator: UnraidSystemCoordinator,
+    sys_data: UnraidSystemData,
+    server_prefix: str,
+    failed_categories: set[str],
+) -> dict[str, _InventoryObservation]:
+    """Prepare registry keys only when a fresh, successful inventory arrives."""
+    observations: dict[str, _InventoryObservation] = {}
+    for category, lifecycle, generation, resources, kinds, matches in (
+        (
+            "containers",
+            system_coordinator.docker_entities,
+            sys_data.docker_inventory_generation,
+            sys_data.containers,
+            DockerEntityKind,
+            is_docker_resource_id,
+        ),
+        (
+            "vms",
+            system_coordinator.vm_entities,
+            sys_data.vm_inventory_generation,
+            sys_data.vms,
+            VmEntityKind,
+            is_vm_resource_id,
+        ),
+    ):
+        if lifecycle.begin_observation(
+            generation, successful=category not in failed_categories
+        ):
+            observations[category] = _InventoryObservation(
+                lifecycle,
+                {
+                    kind.registry_key(server_prefix, resource.name)
+                    for resource in resources
+                    for kind in kinds
+                },
+                matches,
+            )
+    return observations
+
+
+def _inactive_storage_categories(stor_data: UnraidStorageData) -> frozenset[str]:
+    """
+    Return storage categories that cannot have resources in the current state.
+
+    The Unraid API returns no shares while the array is not started. Without
+    this guard, cleanup removes all share entities each time the array stops.
+    An unknown array state does not stop the cleanup.
+    """
+    array_state = stor_data.array_state
+    if array_state is not None and array_state.upper() != ARRAY_STATE_STARTED:
+        return frozenset({"shares"})
+    return frozenset()
+
+
+def _retain_streaks(
+    registered: list[er.RegistryEntry],
+    present_uids: set[str],
+    observations: dict[str, _InventoryObservation],
+    *,
+    storage_ready: bool,
+) -> None:
+    """Drop counters for resources that returned or no longer have entries."""
+    if storage_ready:
+        registered_uids = {entry.unique_id for entry in registered}
+        for removed in _missing_streaks.keys() - (registered_uids - present_uids):
+            _forget_missing(removed)
+
+    if observations:
+        registered_keys = {
+            (entity.entity_id.partition(".")[0], entity.unique_id)
+            for entity in registered
+        }
+        for observation in observations.values():
+            observation.lifecycle.retain_streaks(registered_keys)
 
 
 def async_cleanup_stale_entities(
@@ -401,21 +516,13 @@ def async_cleanup_stale_entities(
         storage_coordinator:  Storage data coordinator.
 
     """
-    # Guard: skip if either coordinator's last update failed (transient errors
-    # must never cause entity loss).
+    # A failed system update cannot supply a new inventory observation.
     if not system_coordinator.last_update_success:
         _LOGGER.debug(
             "Cleanup skipped for entry %s: system coordinator last update failed",
             entry_id,
         )
         return
-    if not storage_coordinator.last_update_success:
-        _LOGGER.debug(
-            "Cleanup skipped for entry %s: storage coordinator last update failed",
-            entry_id,
-        )
-        return
-
     sys_data = system_coordinator.data
     stor_data = storage_coordinator.data
 
@@ -425,19 +532,18 @@ def async_cleanup_stale_entities(
             entry_id,
         )
         return
-    if not isinstance(stor_data, UnraidStorageData):
-        _LOGGER.debug(
-            "Cleanup skipped for entry %s: storage coordinator data not ready",
-            entry_id,
+    storage_ready = storage_coordinator.last_update_success and isinstance(
+        stor_data, UnraidStorageData
+    )
+    # Docker and VM inventories still record presence during a storage outage.
+    # All deletion requires healthy data from both coordinators.
+    expected = (
+        build_expected_dynamic_unique_ids(
+            server_uuid, sys_data, stor_data, include_inventories=False
         )
-        return
-
-    # Build the complete set of unique_ids that should exist right now.
-    expected = build_expected_dynamic_unique_ids(server_uuid, sys_data, stor_data)
-
-    # Collect registered entities for this config entry.
-    ent_reg = er.async_get(hass)
-    registered = er.async_entries_for_config_entry(ent_reg, entry_id)
+        if storage_ready and isinstance(stor_data, UnraidStorageData)
+        else frozenset()
+    )
 
     failed_categories: set[str] = set()
     for coordinator in (system_coordinator, storage_coordinator):
@@ -447,20 +553,36 @@ def async_cleanup_stale_entities(
                 cat for cat, success in statuses.items() if not success
             )
 
+    inactive_categories = (
+        _inactive_storage_categories(stor_data)
+        if storage_ready and isinstance(stor_data, UnraidStorageData)
+        else frozenset()
+    )
+
+    server_prefix = f"{server_uuid}_"
+    observations = _collect_inventory_observations(
+        system_coordinator, sys_data, server_prefix, failed_categories
+    )
+    if not storage_ready and not observations:
+        return
+
+    # Collect registered entities for this config entry.
+    ent_reg = er.async_get(hass)
+    registered = er.async_entries_for_config_entry(ent_reg, entry_id)
+
     orphans, present_uids = _collect_stale_dynamic_entities(
         entry_id=entry_id,
-        server_uuid_prefix=f"{server_uuid}_",
+        server_uuid_prefix=server_prefix,
         registered=registered,
         expected=expected,
         failed_categories=failed_categories,
+        observations=observations,
+        storage_ready=storage_ready,
+        inactive_categories=inactive_categories,
+        storage_snapshot=stor_data,
     )
 
-    # Reset streaks for resources that came back and drop counters for
-    # entities that are no longer registered (removed above or elsewhere).
-    registered_uids = {e.unique_id for e in registered}
-    for uid in list(_missing_streaks):
-        if uid in present_uids or uid not in registered_uids:
-            _missing_streaks.pop(uid, None)
+    _retain_streaks(registered, present_uids, observations, storage_ready=storage_ready)
 
     if not orphans:
         return
@@ -477,11 +599,85 @@ def async_cleanup_stale_entities(
             entity_entry.entity_id,
             entity_entry.unique_id,
         )
-        _missing_streaks.pop(entity_entry.unique_id, None)
+        _forget_missing(entity_entry.unique_id)
         ent_reg.async_remove(entity_entry.entity_id)
+        category = _get_dynamic_resource_category(
+            entity_entry.unique_id[len(server_prefix) :]
+        )
+        if category is not None and (observation := observations.get(category)):
+            observation.lifecycle.entity_removed(
+                (entity_entry.entity_id.partition(".")[0], entity_entry.unique_id)
+            )
 
     # Remove any devices that are now empty after entity removal.
     _async_remove_orphaned_devices(hass, entry_id)
+
+
+def async_cleanup_disabled_monitoring_entities(
+    hass: HomeAssistant,
+    entry: ConfigEntry,
+    server_uuid: str | None,
+    option: MonitoringOption,
+    *,
+    raw_uuid: str | None = None,
+) -> int:
+    """
+    Remove the entity records of a monitoring option that is off.
+
+    The option's ``cleanup`` definition selects the records. Matches only
+    records belonging to *entry*, ``DOMAIN``, and *server_uuid* whose resource
+    ID satisfies the definition for the record's entity domain. Never removes
+    devices or raw legacy placeholder-prefix records.
+    """
+    spec = option.cleanup
+    resource_label = spec.resource_label
+    matches = spec.matches
+    ent_reg = er.async_get(hass)
+    registered = er.async_entries_for_config_entry(ent_reg, entry.entry_id)
+    server_prefix = f"{server_uuid}_"
+    raw_prefix = f"{raw_uuid}_" if raw_uuid and raw_uuid != server_uuid else None
+
+    removed = 0
+    legacy_remaining = 0
+    for entity_entry in registered:
+        if entity_entry.platform != DOMAIN:
+            continue
+        uid = entity_entry.unique_id
+        domain = entity_entry.domain
+        if uid.startswith(server_prefix) and matches(uid[len(server_prefix) :], domain):
+            _forget_missing(uid)
+            ent_reg.async_remove(entity_entry.entity_id)
+            removed += 1
+        elif (
+            raw_prefix is not None
+            and uid.startswith(raw_prefix)
+            and matches(uid[len(raw_prefix) :], domain)
+        ):
+            legacy_remaining += 1
+
+    if removed:
+        _LOGGER.info(
+            "Removed %d %s %s for entry %s (%s monitoring disabled)",
+            removed,
+            resource_label,
+            "entity" if removed == 1 else "entities",
+            entry.entry_id,
+            resource_label,
+        )
+    if legacy_remaining:
+        _LOGGER.warning(
+            "Left %d legacy %s %s for entry %s after an identity migration "
+            "conflict. Go to Settings → Devices & services → Unraid → Entities, "
+            "filter by %s, and delete each stale entity without deleting the "
+            "shared server device",
+            legacy_remaining,
+            resource_label,
+            "entity" if legacy_remaining == 1 else "entities",
+            entry.entry_id,
+            spec.manual_filter_hint,
+        )
+
+    return removed
 
 
 def _async_remove_orphaned_devices(hass: HomeAssistant, entry_id: str) -> None:

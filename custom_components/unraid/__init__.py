@@ -36,13 +36,18 @@ from unraid_api.exceptions import (
 )
 from yarl import URL
 
-from .cleanup import async_cleanup_stale_entities
+from .cleanup import (
+    async_cleanup_disabled_monitoring_entities,
+    async_cleanup_stale_entities,
+)
 from .const import (
     CONF_IGNORE_SSL,
     DEFAULT_PORT,
     DOMAIN,
-    REPAIR_AUTH_FAILED,
+    LEGACY_REPAIR_AUTH_FAILED,
+    docker_stats_stalled_issue_id,
     is_placeholder_uuid,
+    legacy_auth_failed_issue_id,
 )
 from .coordinator import (
     UnraidInfraCoordinator,
@@ -50,9 +55,12 @@ from .coordinator import (
     UnraidSystemCoordinator,
 )
 from .frontend import async_register_frontend
+from .monitoring import DOCKER_MONITORING, MONITORING_OPTIONS, UPS_MONITORING
 from .websocket import UnraidWebSocketManager
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from homeassistant.config_entries import ConfigEntry
     from homeassistant.core import HomeAssistant
     from homeassistant.helpers.typing import ConfigType
@@ -325,8 +333,35 @@ def _normalize_ssl_config(
     return use_ssl, ignore_ssl, not ignore_ssl
 
 
+@callback
+def _async_delete_legacy_issues(
+    hass: HomeAssistant, entry_id: str | None = None
+) -> None:
+    """Delete retired authentication and Docker statistics repair issues."""
+    issue_ids: Sequence[str]
+    if entry_id is not None:
+        issue_ids = (
+            LEGACY_REPAIR_AUTH_FAILED,
+            legacy_auth_failed_issue_id(entry_id),
+            docker_stats_stalled_issue_id(entry_id),
+        )
+    else:
+        issue_ids = [
+            issue_id
+            for domain, issue_id in ir.async_get(hass).issues
+            if domain == DOMAIN
+            and (
+                issue_id == LEGACY_REPAIR_AUTH_FAILED
+                or issue_id.startswith(
+                    (legacy_auth_failed_issue_id(""), docker_stats_stalled_issue_id(""))
+                )
+            )
+        ]
+    for issue_id in issue_ids:
+        ir.async_delete_issue(hass, DOMAIN, issue_id)
+
+
 async def _async_connect_and_get_server_info(
-    hass: HomeAssistant,
     api_client: UnraidClient,
     host: str,
     port: int,
@@ -336,20 +371,9 @@ async def _async_connect_and_get_server_info(
         await api_client.test_connection()
         info = await api_client.get_server_info()
         _LOGGER.debug("Initial connectivity test succeeded for %s:%s", host, port)
-        ir.async_delete_issue(hass, DOMAIN, REPAIR_AUTH_FAILED)
         return info
     except UnraidAuthenticationError as err:
         await api_client.close()
-        ir.async_create_issue(
-            hass,
-            DOMAIN,
-            REPAIR_AUTH_FAILED,
-            is_fixable=True,
-            is_persistent=True,
-            severity=ir.IssueSeverity.ERROR,
-            translation_key="auth_failed",
-            translation_placeholders={"host": host},
-        )
         _LOGGER.warning(
             "Authentication failed for Unraid server %s:%s: %s",
             host,
@@ -445,6 +469,7 @@ async def _async_refresh_coordinators(
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:  # noqa: ARG001
     """Set up the Unraid component and register dashboard frontend."""
+    _async_delete_legacy_issues(hass)
     await async_register_frontend(hass)
     return True
 
@@ -475,7 +500,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: UnraidConfigEntry) -> bo
         verify_ssl=verify_ssl,
         session=session,
     )
-    info = await _async_connect_and_get_server_info(hass, api_client, host, port)
+    info = await _async_connect_and_get_server_info(api_client, host, port)
 
     # Build server info using helper function
     server_info = _build_server_info(info, host, use_ssl)
@@ -485,6 +510,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: UnraidConfigEntry) -> bo
     # servers sharing a placeholder SMBIOS UUID stay distinct at runtime (#351).
     server_info["uuid"] = _resolve_server_identity(info.uuid, entry.unique_id)
     _async_migrate_registry_identity(hass, entry, info.uuid, server_info["uuid"])
+
+    # Remove the records of each monitoring option that is off (ADR 0006).
+    for option in MONITORING_OPTIONS:
+        if not option.is_enabled(entry.options):
+            async_cleanup_disabled_monitoring_entities(
+                hass,
+                entry,
+                server_info["uuid"],
+                option,
+                raw_uuid=info.uuid,
+            )
 
     (
         system_coordinator,
@@ -512,6 +548,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: UnraidConfigEntry) -> bo
         system_coordinator=system_coordinator,
         storage_coordinator=storage_coordinator,
         server_name=server_name,
+        enable_ups_updates=UPS_MONITORING.is_enabled(entry.options),
+        enable_container_stats=DOCKER_MONITORING.is_enabled(entry.options),
+        hass=hass,
+        config_entry=entry,
     )
 
     entry.runtime_data = UnraidRuntimeData(
@@ -588,6 +628,11 @@ async def async_remove_config_entry_device(
     """
     server_uuid = entry.runtime_data.server_info.get("uuid", "unknown")
     return (DOMAIN, server_uuid) not in device_entry.identifiers
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: UnraidConfigEntry) -> None:
+    """Delete repair issues that Home Assistant doesn't delete with the entry."""
+    _async_delete_legacy_issues(hass, entry.entry_id)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: UnraidConfigEntry) -> bool:

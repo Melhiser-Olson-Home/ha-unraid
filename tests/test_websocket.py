@@ -122,6 +122,35 @@ class TestWebSocketManagerLifecycle:
         await manager.async_stop()
 
     @pytest.mark.asyncio
+    async def test_start_skips_ups_subscription_when_disabled(self) -> None:
+        """No ups_updates subscription starts when UPS monitoring is off."""
+
+        async def wait_forever() -> Any:
+            await asyncio.Event().wait()
+            yield  # pragma: no cover
+
+        api = AsyncMock()
+        api.subscribe_container_stats = wait_forever
+        api.subscribe_notification_added = wait_forever
+        api.subscribe_array_updates = wait_forever
+        api.subscribe_ups_updates = MagicMock()
+        system_coordinator = MagicMock()
+        system_coordinator.data = MagicMock()
+        manager = UnraidWebSocketManager(
+            api_client=api,
+            system_coordinator=system_coordinator,
+            server_name="TestServer",
+            enable_ups_updates=False,
+        )
+
+        await manager.async_start()
+        await asyncio.sleep(0)
+        assert len(manager._tasks) == 3
+        assert all("ups_updates" not in task.get_name() for task in manager._tasks)
+        api.subscribe_ups_updates.assert_not_called()
+        await manager.async_stop()
+
+    @pytest.mark.asyncio
     async def test_start_idempotent(self) -> None:
         """Test that calling start twice doesn't duplicate tasks."""
         manager = _make_manager()
@@ -429,6 +458,8 @@ class TestUpsUpdatesSubscription:
             yield update
 
         system_coordinator = AsyncMock()
+
+        system_coordinator.request_ups_query = MagicMock()
         system_coordinator.data = MagicMock()
         api_client = AsyncMock()
         api_client.subscribe_ups_updates = mock_subscribe
@@ -441,6 +472,51 @@ class TestUpsUpdatesSubscription:
         await manager._handle_ups_updates()
 
         system_coordinator.async_request_refresh.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_ups_update_ends_ups_query_backoff(self) -> None:
+        """Each UPS event asks the coordinator to query UPS devices again."""
+
+        async def mock_subscribe() -> Any:
+            yield {"id": "ups-1", "status": "ONLINE"}
+            yield {"id": "ups-1", "status": "ONBATT"}
+
+        system_coordinator = AsyncMock()
+        system_coordinator.request_ups_query = MagicMock()
+        api_client = AsyncMock()
+        api_client.subscribe_ups_updates = mock_subscribe
+
+        manager = _make_manager(
+            api_client=api_client,
+            system_coordinator=system_coordinator,
+        )
+        manager._running = True
+        await manager._handle_ups_updates()
+
+        # Also on a debounced event, so the next poll includes the UPS query.
+        assert system_coordinator.request_ups_query.call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_empty_ups_update_keeps_ups_query_backoff(self) -> None:
+        """Empty or error UPS events do not end the UPS query backoff."""
+
+        async def mock_subscribe() -> Any:
+            yield {}
+            yield None
+
+        system_coordinator = AsyncMock()
+        system_coordinator.request_ups_query = MagicMock()
+        api_client = AsyncMock()
+        api_client.subscribe_ups_updates = mock_subscribe
+
+        manager = _make_manager(
+            api_client=api_client,
+            system_coordinator=system_coordinator,
+        )
+        manager._running = True
+        await manager._handle_ups_updates()
+
+        system_coordinator.request_ups_query.assert_not_called()
 
 
 # =============================================================================
@@ -552,6 +628,8 @@ class TestRefreshDebounce:
             yield update
 
         system_coordinator = AsyncMock()
+
+        system_coordinator.request_ups_query = MagicMock()
         api_client = AsyncMock()
         api_client.subscribe_ups_updates = mock_subscribe
 
@@ -579,6 +657,8 @@ class TestRefreshDebounce:
             yield update2
 
         system_coordinator = AsyncMock()
+
+        system_coordinator.request_ups_query = MagicMock()
         api_client = AsyncMock()
         api_client.subscribe_ups_updates = mock_subscribe
 
@@ -824,6 +904,8 @@ class TestSubscriptionEdgeCases:
             yield MagicMock()
 
         system_coordinator = AsyncMock()
+
+        system_coordinator.request_ups_query = MagicMock()
         api_client = AsyncMock()
         api_client.subscribe_ups_updates = mock_subscribe
 
@@ -853,3 +935,83 @@ class TestSubscriptionEdgeCases:
         await manager._handle_array_updates()
 
         storage_coordinator.async_request_refresh.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_start_uses_config_entry_background_task(self) -> None:
+        """Use config_entry.async_create_background_task when hass and entry are set."""
+        created_tasks: list[asyncio.Task[None]] = []
+
+        def fake_bg_task(_hass: Any, coro: Any, *, name: str) -> asyncio.Task[None]:
+            task: asyncio.Task[None] = asyncio.create_task(coro, name=name)
+            created_tasks.append(task)
+            return task
+
+        hass = MagicMock()
+        entry = MagicMock()
+        entry.async_create_background_task = MagicMock(side_effect=fake_bg_task)
+        api = AsyncMock()
+        api.subscribe_container_stats = AsyncMock(side_effect=asyncio.CancelledError)
+        api.subscribe_ups_updates = AsyncMock(side_effect=asyncio.CancelledError)
+        api.subscribe_notification_added = AsyncMock(side_effect=asyncio.CancelledError)
+        api.subscribe_array_updates = AsyncMock(side_effect=asyncio.CancelledError)
+
+        manager = UnraidWebSocketManager(
+            api_client=api,
+            system_coordinator=MagicMock(),
+            server_name="TestServer",
+            hass=hass,
+            config_entry=entry,
+        )
+        await manager.async_start()
+        assert entry.async_create_background_task.call_count == 4
+        assert len(created_tasks) == 4
+        await manager.async_stop()
+
+    @pytest.mark.asyncio
+    async def test_container_stats_evicts_oldest_entries_beyond_cap(self) -> None:
+        """Container stats map evicts oldest entries (LRU) when cap is exceeded."""
+
+        async def mock_subscribe() -> Any:
+            yield _make_container_stats("c1", cpu_percent=1.0)
+            yield _make_container_stats("c2", cpu_percent=2.0)
+            # Refresh c1 so c2 becomes oldest
+            yield _make_container_stats("c1", cpu_percent=1.5)
+            yield _make_container_stats("c3", cpu_percent=3.0)
+
+        api = AsyncMock()
+        api.subscribe_container_stats = mock_subscribe
+        manager = _make_manager(api_client=api)
+        manager._running = True
+
+        with patch(
+            "custom_components.unraid.websocket.WS_MAX_CONTAINER_STATS_ENTRIES", 2
+        ):
+            await manager._handle_container_stats()
+
+        assert list(manager.container_stats.stats) == ["c1", "c3"]
+        assert manager.container_stats.stats["c1"].cpuPercent == 1.5
+
+    @pytest.mark.asyncio
+    async def test_container_stats_expands_cap_for_large_live_inventory(self) -> None:
+        """Servers with more live containers than the base cap keep all live samples."""
+
+        async def mock_subscribe() -> Any:
+            yield _make_container_stats("stale-0", cpu_percent=0.5)
+            yield _make_container_stats("live-1", cpu_percent=1.0)
+            yield _make_container_stats("live-2", cpu_percent=2.0)
+            yield _make_container_stats("live-3", cpu_percent=3.0)
+
+        api = AsyncMock()
+        api.subscribe_container_stats = mock_subscribe
+        system_coordinator = MagicMock()
+        system_coordinator.data = MagicMock()
+        system_coordinator.data.containers = [MagicMock(), MagicMock(), MagicMock()]
+        manager = _make_manager(api_client=api, system_coordinator=system_coordinator)
+        manager._running = True
+
+        with patch(
+            "custom_components.unraid.websocket.WS_MAX_CONTAINER_STATS_ENTRIES", 2
+        ):
+            await manager._handle_container_stats()
+
+        assert list(manager.container_stats.stats) == ["live-1", "live-2", "live-3"]

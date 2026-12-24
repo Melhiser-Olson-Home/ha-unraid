@@ -1,4 +1,7 @@
 import { expect, test } from "@playwright/test";
+import type { UnraidDockerCard } from "../../src/docker-card";
+import type { UnraidVmCard } from "../../src/vm-card";
+import type { HomeAssistant } from "../../src/ha-types";
 
 test.describe("Unraid Lovelace Dashboard Cards Browser Tests", () => {
   test.beforeEach(async ({ page }) => {
@@ -104,4 +107,155 @@ test.describe("Unraid Lovelace Dashboard Cards Browser Tests", () => {
     await dashboardCard.locator(".tab-btn:has-text('Storage & Disks')").click();
     await expect(dashboardCard.locator("unraid-storage-card")).toBeVisible();
   });
+
+  test("shows custom Docker labels in grid and list views", async ({ page }) => {
+    await page.evaluate(async () => {
+      const hass = (window as unknown as { mockHass: HomeAssistant }).mockHass;
+      hass.states["switch.cube_docker_container_plex"]!.attributes = {
+        friendly_name: "Unraid Container plex",
+        container_name: "plex",
+      };
+      const card = document.querySelector<UnraidDockerCard>("#docker-card")!;
+      card.setConfig({ type: "custom:unraid-docker-card", view_mode: "grid", container_labels: { plex: "Media" } });
+      card.hass = { ...hass };
+      await card.updateComplete;
+    });
+    const card = page.locator("#docker-card");
+    await expect(card.locator(".tile-name[title=plex]")).toHaveText("Media");
+    await expect(card.locator(".tile-name[title=plex]")).toHaveAttribute("title", "plex");
+    await page.evaluate(async () => {
+      const card = document.querySelector<UnraidDockerCard>("#docker-card")!;
+      card.setConfig({ ...card.config, view_mode: "list" });
+      await card.updateComplete;
+    });
+    await expect(card.locator(".row-left span[title=plex]")).toHaveText("Media");
+    await expect(card.locator(".row-left span[title=plex]")).toHaveAttribute("title", "plex");
+  });
+
+  test("persists the VM running default and allows stopped VM filtering", async ({ page }, testInfo) => {
+    await page.evaluate(async () => {
+      const hass = (window as unknown as { mockHass: HomeAssistant }).mockHass;
+      hass.states["switch.cube_virtual_machine_ha"]!.attributes = {
+        friendly_name: "Unraid VM Home Assistant",
+        vm_name: "Home Assistant",
+      };
+      hass.states["switch.cube_virtual_machine_backup"] = {
+        entity_id: "switch.cube_virtual_machine_backup", state: "off", attributes: { vm_name: "Backup" }, last_changed: "", last_updated: "",
+      };
+      const card = document.querySelector<UnraidVmCard>("#vm-card")!;
+      card.style.width = "320px";
+      card.setConfig({ type: "custom:unraid-vm-card", default_filter: "running", vm_labels: { "Home Assistant": "Smart Home" } });
+      card.hass = { ...hass };
+      await card.updateComplete;
+    });
+    const card = page.locator("#vm-card");
+    await expect(card.locator(".vm-name")).toHaveText("Smart Home");
+    await expect(card.locator(".vm-name")).toHaveAttribute("title", "Home Assistant");
+    await card.getByRole("button", { name: "Stopped (1)" }).click();
+    await expect(card.locator(".vm-name")).toHaveText("Backup");
+    await card.getByRole("button", { name: "All (2)" }).click();
+    await expect(card.locator(".vm-name")).toHaveText(["Smart Home", "Backup"]);
+    await card.screenshot({ path: testInfo.outputPath("vm-card.png") });
+  });
+
+  test("truncates long VM names without losing the full tooltip", async ({ page }) => {
+    const fullName = "A virtual machine with a very long descriptive workload name for the dashboard";
+    await page.evaluate(async (name) => {
+      const hass = (window as unknown as { mockHass: HomeAssistant }).mockHass;
+      hass.states["switch.cube_virtual_machine_ha"]!.attributes.vm_name = name;
+      const card = document.querySelector<UnraidVmCard>("#vm-card")!;
+      card.style.width = "320px";
+      card.hass = { ...hass };
+      await card.updateComplete;
+    }, fullName);
+    const name = page.locator("#vm-card .vm-name");
+    await expect(name).toHaveAttribute("title", fullName);
+    expect(await name.evaluate((element) => element.scrollWidth > element.clientWidth)).toBe(true);
+    expect(await name.evaluate((element) => getComputedStyle(element).textOverflow)).toBe("ellipsis");
+  });
+});
+
+test("maps collision-suffixed disk metrics and native RAM without foreign network rows", async ({
+  page,
+}) => {
+  await page.goto("/test/browser/fixture.html");
+  await page.waitForFunction(
+    () => (window as unknown as { fixtureReady?: boolean }).fixtureReady
+  );
+  const snapshot = await (
+    await page.request.get("/test/fixtures/storage-suffixed.json")
+  ).json();
+  await page.evaluate(async (snapshot) => {
+    const hass = {
+      ...(window as unknown as { mockHass: HomeAssistant }).mockHass,
+      states: snapshot.states,
+      entities: snapshot.entities,
+    };
+    hass.formatEntityState = (entity) =>
+      `${entity.state}${entity.attributes.unit_of_measurement ? ` ${entity.attributes.unit_of_measurement}` : ""}`;
+    for (const selector of ["#server-card", "#storage-card"]) {
+      const card = document.querySelector(selector) as HTMLElement & {
+        hass: HomeAssistant;
+        updateComplete: Promise<boolean>;
+      };
+      card.hass = hass;
+      await card.updateComplete;
+    }
+  }, snapshot);
+  await expect(
+    page.locator("#server-card").getByText("8 GiB used", { exact: true })
+  ).toBeVisible();
+  await expect(
+    page.locator("#server-card").getByText("10 TB / 40 TB", { exact: true })
+  ).toBeVisible();
+  const storage = page.locator("#storage-card");
+  await expect(storage.locator(".item-list .list-row")).toHaveCount(6);
+  await expect(storage.getByText("10 TB used of 40 TB (30 TB Free)")).toBeVisible();
+  await expect(storage.getByText("Cache (POOL_2)", { exact: true })).toBeVisible();
+  await expect(storage.getByText("0°C", { exact: true }).first()).toBeVisible();
+  await page.evaluate(async () => {
+    const hass = (window as unknown as { mockHass: HomeAssistant }).mockHass;
+    for (const name of ["aaa_foreign", "other"]) {
+      const entity_id = `sensor.cube_network_${name}_rx`;
+      hass.states[entity_id] = {
+        entity_id,
+        state: "99999",
+        attributes: { unit_of_measurement: "B/s" },
+        last_changed: "",
+        last_updated: "",
+      };
+      hass.entities![entity_id] = {
+        entity_id,
+        platform: name === "aaa_foreign" ? "unraid_management_agent" : "unraid",
+        device_id: name === "other" ? "other" : "dev_1",
+      };
+    }
+    for (const direction of ["rx", "tx"]) {
+      const entity = hass.states[`sensor.cube_network_eth0_${direction}_throughput`]!;
+      entity.state = "25000";
+      entity.attributes.unit_of_measurement = "B/s";
+    }
+    for (const selector of ["#server-card", "#network-card"]) {
+      const card = document.querySelector(selector) as HTMLElement & {
+        hass: HomeAssistant;
+        updateComplete: Promise<boolean>;
+      };
+      card.hass = { ...hass };
+      await card.updateComplete;
+    }
+  });
+  await expect(page.locator("#network-card .network-row")).toHaveCount(1);
+  await expect(
+    page.locator("#network-card").getByText("25.00 kB/s", { exact: true }).first()
+  ).toBeVisible();
+  await expect(
+    page
+      .locator("#server-card")
+      .getByText("↓ 25.00 kB/s • ↑ 25.00 kB/s", { exact: true })
+  ).toBeVisible();
+  expect(
+    await page.evaluate(
+      () => (window as unknown as { __serviceCalls: unknown[] }).__serviceCalls
+    )
+  ).toEqual([]);
 });

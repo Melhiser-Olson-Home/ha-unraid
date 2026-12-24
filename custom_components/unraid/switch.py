@@ -5,7 +5,11 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any
 
-from homeassistant.components.switch import SwitchDeviceClass, SwitchEntity
+# Keep the platform re-export for HA 2026.9, before the const module split.
+from homeassistant.components.switch import (
+    SwitchDeviceClass,  # pyright: ignore[reportPrivateImportUsage]
+    SwitchEntity,
+)
 from homeassistant.const import EntityCategory
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -15,18 +19,23 @@ from unraid_api.models import ArrayDisk, DockerContainer, VmDomain
 
 from .const import (
     ARRAY_STATE_STARTED,
+    CONTAINER_STATE_PAUSED,
+    CONTAINER_STATE_RUNNING,
     DOMAIN,
 )
 from .coordinator import (
     UnraidStorageCoordinator,
     UnraidSystemCoordinator,
+    find_container,
+    find_vm,
 )
+from .docker_entities import DockerEntityKind, validated_http_url
 from .entity import (
     UnraidBaseEntity,
     UnraidCoordinator,
-    async_add_dynamic_resource_entities,
     deduplicate_disks,
 )
+from .vm_entities import VmEntityKind
 
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
@@ -113,7 +122,7 @@ class DockerContainerSwitch(UnraidSwitchEntity[UnraidSystemCoordinator]):
             server_uuid=server_uuid,
             server_name=server_name,
             # Use container NAME for stable unique_id (not ID which changes)
-            resource_id=f"container_switch_{self._container_name}",
+            resource_id=DockerEntityKind.SWITCH.resource_id(self._container_name),
             name=f"Container {self._container_name}",
         )
         self._attr_translation_placeholders = {"name": self._container_name}
@@ -133,9 +142,8 @@ class DockerContainerSwitch(UnraidSwitchEntity[UnraidSystemCoordinator]):
         if data is self._cache_data and self._cached_container is not None:
             return self._cached_container
 
-        # Build lookup dict by NAME for O(1) access (name is stable, ID is not)
-        container_map = {c.name.lstrip("/"): c for c in data.containers}
-        self._cached_container = container_map.get(self._container_name)
+        # Look up container by NAME via coordinator's shared per-refresh index
+        self._cached_container = find_container(data, self._container_name)
         self._cache_data = data
 
         # Update container ID if it changed (after container update/recreate)
@@ -145,12 +153,23 @@ class DockerContainerSwitch(UnraidSwitchEntity[UnraidSystemCoordinator]):
         return self._cached_container
 
     @property
+    def entity_picture(self) -> str | None:
+        """Return validated container icon URL if available."""
+        container = self._get_container()
+        if container is None:
+            return None
+        return validated_http_url(container.iconUrl)
+
+    @property
     def is_on(self) -> bool:
         """Return True if container is running."""
         container = self._get_container()
         if container is None:
             return False
-        return container.is_running
+        return (container.state or "").upper() in {
+            CONTAINER_STATE_RUNNING.upper(),
+            CONTAINER_STATE_PAUSED.upper(),
+        }
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
@@ -160,6 +179,7 @@ class DockerContainerSwitch(UnraidSwitchEntity[UnraidSystemCoordinator]):
             return {}
         attrs: dict[str, Any] = {
             "status": container.state,
+            "container_name": container.name.lstrip("/"),
         }
         if container.status:
             # Docker's own text, e.g. "Up 5 days" or "Exited (0) 2 hours ago"
@@ -187,8 +207,12 @@ class DockerContainerSwitch(UnraidSwitchEntity[UnraidSystemCoordinator]):
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Start container, or unpause it if paused (Docker can't start those)."""
+        # Resolve the latest container ID after recreation before dispatching.
         container = self._get_container()
-        paused = container is not None and (container.state or "").upper() == "PAUSED"
+        paused = (
+            container is not None
+            and (container.state or "").upper() == CONTAINER_STATE_PAUSED.upper()
+        )
         try:
             if paused:
                 await self.coordinator.async_unpause_container(self._container_id)
@@ -215,8 +239,20 @@ class DockerContainerSwitch(UnraidSwitchEntity[UnraidSystemCoordinator]):
         await self.coordinator.async_request_docker_refresh()
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        """Stop container."""
+        """Stop a started container, unpausing first when required."""
+        container = self._get_container()
+        unpaused = False
         try:
+            if (
+                container
+                and (container.state or "").upper() == CONTAINER_STATE_PAUSED.upper()
+            ):
+                try:
+                    await self.coordinator.async_unpause_container(self._container_id)
+                except UnraidAPIError as err:
+                    if not _is_already_state_error(err):
+                        raise
+                unpaused = True
             await self.coordinator.async_stop_container(self._container_id)
             _LOGGER.debug("Stopped Docker container: %s", self._container_id)
         except UnraidAPIError as err:
@@ -227,6 +263,9 @@ class DockerContainerSwitch(UnraidSwitchEntity[UnraidSystemCoordinator]):
                 )
             else:
                 _LOGGER.error("Failed to stop Docker container: %s", err)
+                if unpaused:
+                    # Unpause changed state even though the subsequent stop failed.
+                    await self.coordinator.async_request_docker_refresh()
                 raise HomeAssistantError(
                     translation_domain=DOMAIN,
                     translation_key="container_stop_failed",
@@ -261,7 +300,7 @@ class DockerContainerAutostartSwitch(UnraidSwitchEntity[UnraidSystemCoordinator]
             coordinator=coordinator,
             server_uuid=server_uuid,
             server_name=server_name,
-            resource_id=f"container_autostart_{self._container_name}",
+            resource_id=DockerEntityKind.AUTOSTART.resource_id(self._container_name),
             name=f"Container {self._container_name} autostart",
         )
         self._attr_translation_placeholders = {"name": self._container_name}
@@ -275,8 +314,7 @@ class DockerContainerAutostartSwitch(UnraidSwitchEntity[UnraidSystemCoordinator]
         if data is self._cache_data and self._cached_container is not None:
             return self._cached_container
 
-        container_map = {c.name.lstrip("/"): c for c in data.containers}
-        self._cached_container = container_map.get(self._container_name)
+        self._cached_container = find_container(data, self._container_name)
         self._cache_data = data
 
         if self._cached_container is not None:
@@ -390,7 +428,7 @@ class VirtualMachineSwitch(UnraidSwitchEntity[UnraidSystemCoordinator]):
             server_uuid=server_uuid,
             server_name=server_name,
             # Use VM NAME for stable unique_id (not ID which may change)
-            resource_id=f"vm_switch_{self._vm_name}",
+            resource_id=VmEntityKind.SWITCH.resource_id(self._vm_name),
             name=f"VM {vm.name}",
         )
         self._attr_translation_placeholders = {"name": self._vm_name}
@@ -410,9 +448,8 @@ class VirtualMachineSwitch(UnraidSwitchEntity[UnraidSystemCoordinator]):
         if data is self._cache_data and self._cached_vm is not None:
             return self._cached_vm
 
-        # Build lookup dict by NAME for O(1) access (name is stable)
-        vm_map = {v.name: v for v in data.vms}
-        self._cached_vm = vm_map.get(self._vm_name)
+        # Look up VM by NAME via coordinator's shared per-refresh index
+        self._cached_vm = find_vm(data, self._vm_name)
         self._cache_data = data
 
         # Update the VM ID if it changed
@@ -437,7 +474,10 @@ class VirtualMachineSwitch(UnraidSwitchEntity[UnraidSystemCoordinator]):
             return {}
         attrs: dict[str, Any] = {
             "state": vm.state,
+            "vm_name": vm.name,
         }
+        if vm.uuid:
+            attrs["uuid"] = vm.uuid
         # Safely access optional attributes that may vary across unraid-api versions
         for attr, key in (
             ("memory", "memory"),
@@ -851,13 +891,10 @@ async def async_setup_entry(
             len(system_coordinator.data.containers),
         )
     entry.async_on_unload(
-        async_add_dynamic_resource_entities(
+        system_coordinator.docker_entities.async_register_platform(
             coordinator=system_coordinator,
+            platform="switch",
             async_add_entities=async_add_entities,
-            get_resources=lambda: (
-                system_coordinator.data.containers if system_coordinator.data else []
-            ),
-            get_key=lambda container: container.name.lstrip("/"),
             create_entities=lambda container: [
                 DockerContainerSwitch(
                     system_coordinator,
@@ -875,13 +912,10 @@ async def async_setup_entry(
         )
     )
     entry.async_on_unload(
-        async_add_dynamic_resource_entities(
+        system_coordinator.vm_entities.async_register_platform(
             coordinator=system_coordinator,
+            platform="switch",
             async_add_entities=async_add_entities,
-            get_resources=lambda: (
-                system_coordinator.data.vms if system_coordinator.data else []
-            ),
-            get_key=lambda vm: vm.name,
             create_entities=lambda vm: [
                 VirtualMachineSwitch(
                     system_coordinator,

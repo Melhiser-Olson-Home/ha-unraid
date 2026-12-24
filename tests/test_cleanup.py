@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock, patch
 
+import pytest
 from homeassistant.core import HomeAssistant
 
 from custom_components.unraid import cleanup as cleanup_module
@@ -11,10 +12,22 @@ from custom_components.unraid.cleanup import (
     _MISSING_STREAK_THRESHOLD,
     _get_dynamic_resource_category,
     _is_dynamic_resource_id,
+    async_cleanup_disabled_monitoring_entities,
     async_cleanup_stale_entities,
     build_expected_dynamic_unique_ids,
 )
-from custom_components.unraid.const import DOMAIN
+from custom_components.unraid.const import CONF_ENABLE_CONTAINER_UPDATES, DOMAIN
+from custom_components.unraid.docker_entities import (
+    DockerEntityKind,
+    DockerEntityLifecycle,
+)
+from custom_components.unraid.monitoring import (
+    DOCKER_MONITORING,
+    NETWORK_MONITORING,
+    UPS_MONITORING,
+    VM_MONITORING,
+)
+from custom_components.unraid.vm_entities import VmEntityKind, VmEntityLifecycle
 from tests.conftest import make_storage_data, make_system_data
 
 # Fake server UUID used throughout these tests
@@ -44,10 +57,6 @@ class TestIsDynamicResourceId:
 
     def test_container_restart(self) -> None:
         assert _is_dynamic_resource_id("container_restart_myapp") is True
-
-    def test_container_pause_buttons(self) -> None:
-        assert _is_dynamic_resource_id("container_pause_myapp") is True
-        assert _is_dynamic_resource_id("container_unpause_myapp") is True
 
     def test_container_cpu_sensor(self) -> None:
         assert _is_dynamic_resource_id("container_myapp_cpu") is True
@@ -121,8 +130,9 @@ class TestIsDynamicResourceId:
     def test_ups_connected(self) -> None:
         assert _is_dynamic_resource_id("ups_ups1_connected") is True
 
-    def test_temperature_sensor(self) -> None:
-        assert _is_dynamic_resource_id("temp_coretemp_core_0") is True
+    def test_temperature_sensor_is_retained(self) -> None:
+        """A missing temperature sample is not evidence of hardware removal."""
+        assert _is_dynamic_resource_id("temp_coretemp_core_0") is False
 
     def test_network_rx(self) -> None:
         assert _is_dynamic_resource_id("network_eth0_rx") is True
@@ -247,8 +257,6 @@ class TestBuildExpectedDynamicUniqueIds:
         assert f"{_UUID}_container_switch_myapp" in result
         assert f"{_UUID}_container_autostart_myapp" in result
         assert f"{_UUID}_container_restart_myapp" in result
-        assert f"{_UUID}_container_pause_myapp" in result
-        assert f"{_UUID}_container_unpause_myapp" in result
         assert f"{_UUID}_container_myapp_cpu" in result
         assert f"{_UUID}_container_myapp_memory" in result
         assert f"{_UUID}_container_myapp_memory_pct" in result
@@ -332,6 +340,7 @@ class TestBuildExpectedDynamicUniqueIds:
         assert f"{_UUID}_disk_sdb_usage" in result
         assert f"{_UUID}_disk_health_sdb" in result
         assert f"{_UUID}_disk_spin_sdb" in result
+        assert f"{_UUID}_disk_spin_status_sdb" in result
         assert f"{_UUID}_disk_sdb_clear_statistics" in result
 
     def test_parity_disk_ids(self) -> None:
@@ -386,14 +395,20 @@ class TestBuildExpectedDynamicUniqueIds:
     def test_network_interface_ids(self) -> None:
         iface = MagicMock()
         iface.name = "eth0"
+        unnamed = MagicMock()
+        unnamed.name = None
 
         sys_data = make_system_data()
-        sys_data.network_metrics = [iface]  # type: ignore[assignment]
+        sys_data.network_metrics = [iface, unnamed]  # type: ignore[assignment]
+        sys_data.network_interfaces = [iface, unnamed]  # type: ignore[assignment]
         stor_data = make_storage_data()
         result = build_expected_dynamic_unique_ids(_UUID, sys_data, stor_data)
 
         assert f"{_UUID}_network_eth0_rx" in result
         assert f"{_UUID}_network_eth0_tx" in result
+        assert f"{_UUID}_network_eth0_link" in result
+        assert f"{_UUID}_network_eth0_speed" in result
+        assert f"{_UUID}_network_eth0_ip" in result
 
 
 # =============================================================================
@@ -410,6 +425,7 @@ class TestAsyncCleanupStaleEntities:
     def setup_method(self) -> None:
         """Isolate the module-level streak counters between tests."""
         cleanup_module._missing_streaks.clear()
+        cleanup_module._missing_snapshots.clear()
 
     def _make_system_coordinator(
         self,
@@ -421,6 +437,8 @@ class TestAsyncCleanupStaleEntities:
         coord = MagicMock()
         coord.last_update_success = last_update_success
         coord.data = make_system_data() if data_override is _SENTINEL else data_override
+        coord.docker_entities = DockerEntityLifecycle()
+        coord.vm_entities = VmEntityLifecycle()
         coord.optional_query_status = (
             {
                 "containers": True,
@@ -563,6 +581,7 @@ class TestAsyncCleanupStaleEntities:
             ),
         ):
             for _ in range(_MISSING_STREAK_THRESHOLD):
+                sys_coord.data.docker_inventory_generation += 1
                 async_cleanup_stale_entities(
                     hass, "entry1", _UUID, sys_coord, stor_coord
                 )
@@ -618,13 +637,12 @@ class TestAsyncCleanupStaleEntities:
             ),
         ):
             for _ in range(_MISSING_STREAK_THRESHOLD):
+                sys_coord.data.docker_inventory_generation += 1
                 async_cleanup_stale_entities(
                     hass, "entry1", _UUID, sys_coord, stor_coord
                 )
 
         mock_reg.async_remove.assert_not_called()
-        assert f"{_UUID}_container_switch_oldapp" not in cleanup_module._missing_streaks
-        assert f"{_UUID}_container_oldapp_cpu" not in cleanup_module._missing_streaks
 
     async def test_removes_all_containers_when_query_succeeded_empty(
         self, hass: HomeAssistant
@@ -664,6 +682,7 @@ class TestAsyncCleanupStaleEntities:
             ),
         ):
             for _ in range(_MISSING_STREAK_THRESHOLD):
+                sys_coord.data.docker_inventory_generation += 1
                 async_cleanup_stale_entities(
                     hass, "entry1", _UUID, sys_coord, stor_coord
                 )
@@ -822,6 +841,8 @@ class TestAsyncCleanupStaleEntities:
             ),
         ):
             for _ in range(_MISSING_STREAK_THRESHOLD):
+                # Each storage refresh supplies a new snapshot.
+                stor_coord.data = make_storage_data(disks=[])
                 async_cleanup_stale_entities(
                     hass, "entry1", _UUID, sys_coord, stor_coord
                 )
@@ -864,6 +885,8 @@ class TestAsyncCleanupStaleEntities:
             ),
         ):
             for _ in range(_MISSING_STREAK_THRESHOLD):
+                # Each storage refresh supplies a new snapshot.
+                stor_coord.data = make_storage_data(shares=[])
                 async_cleanup_stale_entities(
                     hass, "entry1", _UUID, sys_coord, stor_coord
                 )
@@ -1043,10 +1066,10 @@ class TestAsyncCleanupStaleEntities:
                 return_value=[],
             ),
         ):
+            sys_coord.data.docker_inventory_generation = 1
             async_cleanup_stale_entities(hass, "entry1", _UUID, sys_coord, stor_coord)
 
         mock_reg.async_remove.assert_not_called()
-        assert cleanup_module._missing_streaks[f"{_UUID}_container_switch_oldapp"] == 1
 
     async def test_streak_resets_when_resource_returns(
         self, hass: HomeAssistant
@@ -1095,12 +1118,17 @@ class TestAsyncCleanupStaleEntities:
             ),
         ):
             # missing, present, missing, missing — never 3 consecutive
-            for coord in (
-                sys_coord_missing,
-                sys_coord_present,
-                sys_coord_missing,
-                sys_coord_missing,
+            sys_coord_present.docker_entities = sys_coord_missing.docker_entities
+            for generation, coord in enumerate(
+                (
+                    sys_coord_missing,
+                    sys_coord_present,
+                    sys_coord_missing,
+                    sys_coord_missing,
+                ),
+                start=1,
             ):
+                coord.data.docker_inventory_generation = generation
                 async_cleanup_stale_entities(hass, "entry1", _UUID, coord, stor_coord)
 
         mock_reg.async_remove.assert_not_called()
@@ -1175,6 +1203,7 @@ class TestAsyncCleanupStaleEntities:
             ),
         ):
             for _ in range(_MISSING_STREAK_THRESHOLD):
+                sys_coord.data.docker_inventory_generation += 1
                 async_cleanup_stale_entities(
                     hass, "entry1", _UUID, sys_coord, stor_coord
                 )
@@ -1185,6 +1214,126 @@ class TestAsyncCleanupStaleEntities:
 # =============================================================================
 # async_remove_config_entry_device (in __init__.py)
 # =============================================================================
+
+
+class TestStorageCleanupWithRegistry:
+    """Real-registry tests for disk and share cleanup."""
+
+    def _setup(
+        self, hass: HomeAssistant, *resource_ids: str
+    ) -> tuple[str, dict[str, str]]:
+        """Register a config entry and sensor entities; return entity IDs."""
+        from homeassistant.helpers import entity_registry as er
+        from pytest_homeassistant.common import MockConfigEntry
+
+        entry = MockConfigEntry(domain=DOMAIN, unique_id=_UUID)
+        entry.add_to_hass(hass)
+        ent_reg = er.async_get(hass)
+        entity_ids = {
+            resource_id: ent_reg.async_get_or_create(
+                "sensor", DOMAIN, f"{_UUID}_{resource_id}", config_entry=entry
+            ).entity_id
+            for resource_id in resource_ids
+        }
+        return entry.entry_id, entity_ids
+
+    def _coordinators(self) -> tuple[MagicMock, MagicMock]:
+        sys_coord = MagicMock()
+        sys_coord.last_update_success = True
+        sys_coord.data = make_system_data()
+        sys_coord.docker_entities = DockerEntityLifecycle()
+        sys_coord.vm_entities = VmEntityLifecycle()
+        sys_coord.optional_query_status = {}
+        stor_coord = MagicMock()
+        stor_coord.last_update_success = True
+        stor_coord.optional_query_status = {"shares": True}
+        return sys_coord, stor_coord
+
+    def _registered(self, hass: HomeAssistant, entity_id: str) -> bool:
+        from homeassistant.helpers import entity_registry as er
+
+        return er.async_get(hass).async_get(entity_id) is not None
+
+    @pytest.mark.parametrize("array_state", ["STOPPED", "stopped", "NEW_ARRAY"])
+    async def test_keeps_share_entities_while_array_stopped(
+        self, hass: HomeAssistant, array_state: str
+    ) -> None:
+        """No shares while the array is stopped must not prune share entities."""
+        entry_id, entity_ids = self._setup(hass, "share_movies_usage")
+        share_entity_id = entity_ids["share_movies_usage"]
+        sys_coord, stor_coord = self._coordinators()
+
+        def run_cleanup(times: int, state: str) -> None:
+            for _ in range(times):
+                # Each storage refresh supplies a new snapshot.
+                stor_coord.data = make_storage_data(array_state=state, shares=[])
+                async_cleanup_stale_entities(
+                    hass, entry_id, _UUID, sys_coord, stor_coord
+                )
+
+        # Missing for 2 refreshes with the array started, then the array
+        # stops for longer than the threshold.
+        run_cleanup(_MISSING_STREAK_THRESHOLD - 1, "STARTED")
+        run_cleanup(_MISSING_STREAK_THRESHOLD + 2, array_state)
+        assert self._registered(hass, share_entity_id)
+
+        # The stopped array reset the missing streak: after the array
+        # starts, the share must be missing for the full threshold again.
+        run_cleanup(_MISSING_STREAK_THRESHOLD - 1, "STARTED")
+        assert self._registered(hass, share_entity_id)
+        run_cleanup(1, "STARTED")
+        assert not self._registered(hass, share_entity_id)
+
+    async def test_stopped_array_does_not_keep_disk_entities(
+        self, hass: HomeAssistant
+    ) -> None:
+        """The stopped-array guard applies to shares only."""
+        entry_id, entity_ids = self._setup(hass, "disk_sdb_temp")
+        sys_coord, stor_coord = self._coordinators()
+
+        for _ in range(_MISSING_STREAK_THRESHOLD):
+            stor_coord.data = make_storage_data(array_state="STOPPED", disks=[])
+            async_cleanup_stale_entities(hass, entry_id, _UUID, sys_coord, stor_coord)
+
+        assert not self._registered(hass, entity_ids["disk_sdb_temp"])
+
+    async def test_storage_snapshot_counts_once(self, hass: HomeAssistant) -> None:
+        """System refreshes that reuse one storage snapshot count one miss."""
+        entry_id, entity_ids = self._setup(hass, "share_movies_usage", "disk_sdb_temp")
+        sys_coord, stor_coord = self._coordinators()
+        stor_coord.data = make_storage_data(shares=[], disks=[])
+
+        # Many system refreshes, one storage snapshot: one miss.
+        for _ in range(_MISSING_STREAK_THRESHOLD * 3):
+            async_cleanup_stale_entities(hass, entry_id, _UUID, sys_coord, stor_coord)
+        assert all(self._registered(hass, eid) for eid in entity_ids.values())
+        assert cleanup_module._missing_streaks[f"{_UUID}_share_movies_usage"] == 1
+
+        # Each new storage snapshot adds one miss.
+        for _ in range(_MISSING_STREAK_THRESHOLD - 1):
+            stor_coord.data = make_storage_data(shares=[], disks=[])
+            async_cleanup_stale_entities(hass, entry_id, _UUID, sys_coord, stor_coord)
+
+        assert not any(self._registered(hass, eid) for eid in entity_ids.values())
+        assert not cleanup_module._missing_snapshots
+
+    async def test_failed_shares_query_keeps_all_shares_and_logs_once(
+        self, hass: HomeAssistant, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A failed shares query keeps each share entity and logs one skip."""
+        entry_id, entity_ids = self._setup(
+            hass, "share_movies_usage", "share_photos_usage"
+        )
+        sys_coord, stor_coord = self._coordinators()
+        stor_coord.optional_query_status = {"shares": False}
+
+        for _ in range(_MISSING_STREAK_THRESHOLD):
+            stor_coord.data = make_storage_data(shares=[])
+            caplog.clear()
+            async_cleanup_stale_entities(hass, entry_id, _UUID, sys_coord, stor_coord)
+            assert caplog.text.count("Skipping shares entity cleanup") == 1
+
+        assert all(self._registered(hass, eid) for eid in entity_ids.values())
 
 
 class TestAsyncRemoveConfigEntryDevice:
@@ -1219,31 +1368,542 @@ class TestAsyncRemoveConfigEntryDevice:
         assert result is True
 
 
-def test_every_container_button_is_expected() -> None:
-    """
-    Each per-container button's unique_id must be in the expected set.
+@pytest.mark.parametrize("state", ["PAUSED", "EXITED"])
+def test_pause_controls_follow_reported_container_inventory(state: str) -> None:
+    """Cleanup retains reported pause controls and recognizes their namespaces."""
+    from unraid_api.models import DockerContainer
 
-    Cleanup removes any "container_" entity it doesn't expect, so a button
-    missing here is created and then deleted as stale on the next pass.
-    """
-    from custom_components.unraid.button import (
-        DockerContainerPauseButton,
-        DockerContainerRestartButton,
-        DockerContainerUnpauseButton,
+    from custom_components.unraid.cleanup import _is_dynamic_resource_id
+
+    data = make_system_data(
+        containers=[DockerContainer(id="ct:1", name="/web", state=state)]
     )
-
-    container = MagicMock()
-    container.name = "/myapp"
-    container.id = "abc123"
-    container.is_running = True
-    expected = build_expected_dynamic_unique_ids(
-        _UUID, make_system_data(containers=[container]), make_storage_data()
+    expected = build_expected_dynamic_unique_ids(_UUID, data, make_storage_data())
+    empty = build_expected_dynamic_unique_ids(
+        _UUID, make_system_data(), make_storage_data()
     )
+    for action in ("pause", "unpause"):
+        resource = f"container_{action}_web"
+        assert _is_dynamic_resource_id(resource)
+        assert f"{_UUID}_{resource}" in expected
+        assert f"{_UUID}_{resource}" not in empty
 
-    for button_cls in (
-        DockerContainerRestartButton,
-        DockerContainerPauseButton,
-        DockerContainerUnpauseButton,
-    ):
-        button = button_cls(MagicMock(), _UUID, "tower", container)
-        assert button.unique_id in expected, button_cls.__name__
+
+class TestAsyncCleanupDisabledDockerEntities:
+    """Real-registry tests for option-driven disabled Docker entity cleanup."""
+
+    async def test_removes_all_per_container_kinds_and_keeps_others(
+        self, hass: HomeAssistant
+    ) -> None:
+        """Remove per-container, server-level and stale Docker records only."""
+        from homeassistant.helpers import device_registry as dr
+        from homeassistant.helpers import entity_registry as er
+        from pytest_homeassistant.common import MockConfigEntry
+
+        entry = MockConfigEntry(
+            domain=DOMAIN,
+            unique_id=_UUID,
+            options={CONF_ENABLE_CONTAINER_UPDATES: False},
+        )
+        entry.add_to_hass(hass)
+        other_entry = MockConfigEntry(domain=DOMAIN, unique_id="other-server")
+        other_entry.add_to_hass(hass)
+
+        dev_reg = dr.async_get(hass)
+        ent_reg = er.async_get(hass)
+
+        server_device = dev_reg.async_get_or_create(
+            config_entry_id=entry.entry_id,
+            identifiers={(DOMAIN, _UUID)},
+            name="tower",
+        )
+
+        # All 12 per-container kinds for container "web"
+        per_container_entries = [
+            ent_reg.async_get_or_create(
+                kind.value[0],
+                DOMAIN,
+                f"{_UUID}_{kind.resource_id('web')}",
+                config_entry=entry,
+                device_id=server_device.id,
+            )
+            for kind in DockerEntityKind
+        ]
+        # Disabled per-container entity and stale container outside inventory
+        disabled_entry = ent_reg.async_get_or_create(
+            "sensor",
+            DOMAIN,
+            f"{_UUID}_{DockerEntityKind.CPU.resource_id('disabled_app')}",
+            config_entry=entry,
+            device_id=server_device.id,
+            disabled_by=er.RegistryEntryDisabler.USER,
+        )
+        stale_entry = ent_reg.async_get_or_create(
+            "switch",
+            DOMAIN,
+            f"{_UUID}_{DockerEntityKind.SWITCH.resource_id('old_app')}",
+            config_entry=entry,
+            device_id=server_device.id,
+        )
+
+        # Server-level Docker entities are removed too (#496)
+        server_level_entries = [
+            ent_reg.async_get_or_create(
+                domain,
+                DOMAIN,
+                f"{_UUID}_{resource_id}",
+                config_entry=entry,
+                device_id=server_device.id,
+            )
+            for domain, resource_id in (
+                ("sensor", "docker_total_cpu"),
+                ("sensor", "docker_total_memory_pct"),
+                ("sensor", "docker_total_memory_bytes"),
+                ("sensor", "container_updates_count"),
+                ("button", "update_all_containers"),
+                ("button", "check_container_updates"),
+            )
+        ]
+
+        # Retained entities on the same entry
+        retained_entries = [
+            ent_reg.async_get_or_create(
+                "switch",
+                DOMAIN,
+                f"{_UUID}_vm_switch_ubuntu",
+                config_entry=entry,
+                device_id=server_device.id,
+            ),
+            ent_reg.async_get_or_create(
+                "sensor",
+                DOMAIN,
+                f"{_UUID}_cpu_usage",
+                config_entry=entry,
+                device_id=server_device.id,
+            ),
+            ent_reg.async_get_or_create(
+                "sensor",
+                DOMAIN,
+                f"{_UUID}_disk_sda_usage",
+                config_entry=entry,
+                device_id=server_device.id,
+            ),
+            ent_reg.async_get_or_create(
+                "switch",
+                "other_integration",
+                f"{_UUID}_container_switch_web",
+                config_entry=entry,
+                device_id=server_device.id,
+            ),
+            ent_reg.async_get_or_create(
+                "switch",
+                DOMAIN,
+                "other-server_container_switch_web",
+                config_entry=other_entry,
+            ),
+        ]
+
+        removed = async_cleanup_disabled_monitoring_entities(
+            hass, entry, _UUID, DOCKER_MONITORING
+        )
+        assert removed == len(per_container_entries) + 2 + len(server_level_entries)
+        # Repeating cleanup on a clean registry is an idempotent no-op.
+        assert (
+            async_cleanup_disabled_monitoring_entities(
+                hass, entry, _UUID, DOCKER_MONITORING
+            )
+            == 0
+        )
+
+        for removed_entry in [
+            *per_container_entries,
+            disabled_entry,
+            stale_entry,
+            *server_level_entries,
+        ]:
+            assert ent_reg.async_get(removed_entry.entity_id) is None
+
+        for retained in retained_entries:
+            assert ent_reg.async_get(retained.entity_id) is not None
+
+        assert dev_reg.async_get(server_device.id) is not None
+
+    async def test_legacy_placeholder_conflict_left_and_logged(
+        self, hass: HomeAssistant, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Legacy raw-prefix records are left intact and logged with manual guidance."""
+        from homeassistant.helpers import entity_registry as er
+        from pytest_homeassistant.common import MockConfigEntry
+
+        raw_uuid = "03000200-0400-0500-0006-000700080009"
+        resolved_uuid = f"{raw_uuid}_tower"
+        entry = MockConfigEntry(domain=DOMAIN, unique_id=resolved_uuid)
+        entry.add_to_hass(hass)
+        ent_reg = er.async_get(hass)
+
+        resolved_rec = ent_reg.async_get_or_create(
+            "switch",
+            DOMAIN,
+            f"{resolved_uuid}_container_switch_web",
+            config_entry=entry,
+        )
+        legacy_rec = ent_reg.async_get_or_create(
+            "switch",
+            DOMAIN,
+            f"{raw_uuid}_container_switch_web",
+            config_entry=entry,
+        )
+
+        with caplog.at_level("WARNING"):
+            removed = async_cleanup_disabled_monitoring_entities(
+                hass, entry, resolved_uuid, DOCKER_MONITORING, raw_uuid=raw_uuid
+            )
+
+        assert removed == 1
+        assert ent_reg.async_get(resolved_rec.entity_id) is None
+        assert ent_reg.async_get(legacy_rec.entity_id) is not None
+        assert "Settings → Devices & services → Unraid → Entities" in caplog.text
+        assert "server device" in caplog.text
+        # Docker cleanup also matches server-level records, so the hint names
+        # words that find them, not a container name.
+        assert 'filter by each of "container" and "Docker"' in caplog.text
+
+    async def test_cleans_up_when_server_uuid_is_none(
+        self, hass: HomeAssistant
+    ) -> None:
+        """Removes per-container and per-VM records created under a None server UUID."""
+        from homeassistant.helpers import entity_registry as er
+        from pytest_homeassistant.common import MockConfigEntry
+
+        entry = MockConfigEntry(domain=DOMAIN, unique_id="192.168.1.100")
+        entry.add_to_hass(hass)
+        ent_reg = er.async_get(hass)
+
+        docker_rec = ent_reg.async_get_or_create(
+            "switch",
+            DOMAIN,
+            f"None_{DockerEntityKind.SWITCH.resource_id('web')}",
+            config_entry=entry,
+        )
+        vm_rec = ent_reg.async_get_or_create(
+            "switch",
+            DOMAIN,
+            f"None_{VmEntityKind.SWITCH.resource_id('ubuntu')}",
+            config_entry=entry,
+        )
+
+        assert (
+            async_cleanup_disabled_monitoring_entities(
+                hass, entry, None, DOCKER_MONITORING
+            )
+            == 1
+        )
+        assert (
+            async_cleanup_disabled_monitoring_entities(hass, entry, None, VM_MONITORING)
+            == 1
+        )
+        assert ent_reg.async_get(docker_rec.entity_id) is None
+        assert ent_reg.async_get(vm_rec.entity_id) is None
+
+
+class TestAsyncCleanupDisabledVmEntities:
+    """Real-registry tests for option-driven disabled VM entity cleanup."""
+
+    async def test_removes_all_per_vm_kinds_and_keeps_others(
+        self, hass: HomeAssistant
+    ) -> None:
+        """Remove all 7 VM kinds and disabled/stale records; keep others."""
+        from homeassistant.helpers import device_registry as dr
+        from homeassistant.helpers import entity_registry as er
+        from pytest_homeassistant.common import MockConfigEntry
+
+        entry = MockConfigEntry(domain=DOMAIN, unique_id=_UUID)
+        entry.add_to_hass(hass)
+        other_entry = MockConfigEntry(domain=DOMAIN, unique_id="other-server")
+        other_entry.add_to_hass(hass)
+
+        dev_reg = dr.async_get(hass)
+        ent_reg = er.async_get(hass)
+
+        server_device = dev_reg.async_get_or_create(
+            config_entry_id=entry.entry_id,
+            identifiers={(DOMAIN, _UUID)},
+            name="tower",
+        )
+
+        per_vm_entries = [
+            ent_reg.async_get_or_create(
+                kind.value[0],
+                DOMAIN,
+                f"{_UUID}_{kind.resource_id('ubuntu')}",
+                config_entry=entry,
+                device_id=server_device.id,
+            )
+            for kind in VmEntityKind
+        ]
+        disabled_entry = ent_reg.async_get_or_create(
+            "sensor",
+            DOMAIN,
+            f"{_UUID}_{VmEntityKind.STATUS.resource_id('disabled_vm')}",
+            config_entry=entry,
+            device_id=server_device.id,
+            disabled_by=er.RegistryEntryDisabler.USER,
+        )
+        stale_entry = ent_reg.async_get_or_create(
+            "switch",
+            DOMAIN,
+            f"{_UUID}_{VmEntityKind.SWITCH.resource_id('old_vm')}",
+            config_entry=entry,
+            device_id=server_device.id,
+        )
+
+        retained_entries = [
+            ent_reg.async_get_or_create(
+                "switch",
+                DOMAIN,
+                f"{_UUID}_{DockerEntityKind.SWITCH.resource_id('web')}",
+                config_entry=entry,
+                device_id=server_device.id,
+            ),
+            ent_reg.async_get_or_create(
+                "sensor",
+                DOMAIN,
+                f"{_UUID}_cpu_usage",
+                config_entry=entry,
+                device_id=server_device.id,
+            ),
+            ent_reg.async_get_or_create(
+                "sensor",
+                DOMAIN,
+                f"{_UUID}_disk_sda_usage",
+                config_entry=entry,
+                device_id=server_device.id,
+            ),
+            ent_reg.async_get_or_create(
+                "switch",
+                "other_integration",
+                f"{_UUID}_vm_switch_ubuntu",
+                config_entry=entry,
+                device_id=server_device.id,
+            ),
+            ent_reg.async_get_or_create(
+                "switch",
+                DOMAIN,
+                "other-server_vm_switch_ubuntu",
+                config_entry=other_entry,
+            ),
+        ]
+
+        removed = async_cleanup_disabled_monitoring_entities(
+            hass, entry, _UUID, VM_MONITORING
+        )
+        assert removed == len(per_vm_entries) + 2
+
+        for removed_entry in [*per_vm_entries, disabled_entry, stale_entry]:
+            assert ent_reg.async_get(removed_entry.entity_id) is None
+
+        for retained in retained_entries:
+            assert ent_reg.async_get(retained.entity_id) is not None
+
+        assert dev_reg.async_get(server_device.id) is not None
+
+    async def test_legacy_placeholder_conflict_left_and_logged(
+        self, hass: HomeAssistant, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Leave legacy raw-prefix VM records intact and log manual guidance."""
+        from homeassistant.helpers import entity_registry as er
+        from pytest_homeassistant.common import MockConfigEntry
+
+        raw_uuid = "03000200-0400-0500-0006-000700080009"
+        resolved_uuid = f"{raw_uuid}_tower"
+        entry = MockConfigEntry(domain=DOMAIN, unique_id=resolved_uuid)
+        entry.add_to_hass(hass)
+        ent_reg = er.async_get(hass)
+
+        resolved_rec = ent_reg.async_get_or_create(
+            "switch",
+            DOMAIN,
+            f"{resolved_uuid}_vm_switch_ubuntu",
+            config_entry=entry,
+        )
+        legacy_rec = ent_reg.async_get_or_create(
+            "switch",
+            DOMAIN,
+            f"{raw_uuid}_vm_switch_ubuntu",
+            config_entry=entry,
+        )
+
+        with caplog.at_level("WARNING"):
+            removed = async_cleanup_disabled_monitoring_entities(
+                hass, entry, resolved_uuid, VM_MONITORING, raw_uuid=raw_uuid
+            )
+
+        assert removed == 1
+        assert ent_reg.async_get(resolved_rec.entity_id) is None
+        assert ent_reg.async_get(legacy_rec.entity_id) is not None
+        assert "Settings → Devices & services → Unraid → Entities" in caplog.text
+        assert "server device" in caplog.text
+
+    async def test_cleans_up_when_server_uuid_is_none(
+        self, hass: HomeAssistant
+    ) -> None:
+        """Removes per-container and per-VM records created under a None server UUID."""
+        from homeassistant.helpers import entity_registry as er
+        from pytest_homeassistant.common import MockConfigEntry
+
+        entry = MockConfigEntry(domain=DOMAIN, unique_id="192.168.1.100")
+        entry.add_to_hass(hass)
+        ent_reg = er.async_get(hass)
+
+        docker_rec = ent_reg.async_get_or_create(
+            "switch",
+            DOMAIN,
+            f"None_{DockerEntityKind.SWITCH.resource_id('web')}",
+            config_entry=entry,
+        )
+        vm_rec = ent_reg.async_get_or_create(
+            "switch",
+            DOMAIN,
+            f"None_{VmEntityKind.SWITCH.resource_id('ubuntu')}",
+            config_entry=entry,
+        )
+
+        assert (
+            async_cleanup_disabled_monitoring_entities(
+                hass, entry, None, DOCKER_MONITORING
+            )
+            == 1
+        )
+        assert (
+            async_cleanup_disabled_monitoring_entities(hass, entry, None, VM_MONITORING)
+            == 1
+        )
+        assert ent_reg.async_get(docker_rec.entity_id) is None
+        assert ent_reg.async_get(vm_rec.entity_id) is None
+
+
+class TestAsyncCleanupDisabledUpsEntities:
+    """Tests for removing UPS entity records when UPS monitoring is off."""
+
+    async def test_removes_only_ups_records_of_this_server(
+        self, hass: HomeAssistant
+    ) -> None:
+        """Remove UPS records of this entry and server, and keep the rest."""
+        from homeassistant.helpers import entity_registry as er
+        from pytest_homeassistant.common import MockConfigEntry
+
+        entry = MockConfigEntry(domain=DOMAIN, unique_id=_UUID)
+        entry.add_to_hass(hass)
+        other_entry = MockConfigEntry(domain=DOMAIN, unique_id="other-server")
+        other_entry.add_to_hass(hass)
+        ent_reg = er.async_get(hass)
+
+        ups_entries = [
+            ent_reg.async_get_or_create(
+                "sensor", DOMAIN, f"{_UUID}_ups_ups:1_battery", config_entry=entry
+            ),
+            ent_reg.async_get_or_create(
+                "sensor", DOMAIN, f"{_UUID}_ups_ups:1_status", config_entry=entry
+            ),
+            ent_reg.async_get_or_create(
+                "binary_sensor",
+                DOMAIN,
+                f"{_UUID}_ups_ups:1_connected",
+                config_entry=entry,
+            ),
+        ]
+        retained_entries = [
+            ent_reg.async_get_or_create(
+                "sensor", DOMAIN, f"{_UUID}_cpu_usage", config_entry=entry
+            ),
+            ent_reg.async_get_or_create(
+                "sensor",
+                "other_integration",
+                f"{_UUID}_ups_ups:1_battery",
+                config_entry=entry,
+            ),
+            ent_reg.async_get_or_create(
+                "sensor",
+                DOMAIN,
+                "other-server_ups_ups:1_battery",
+                config_entry=other_entry,
+            ),
+        ]
+
+        assert async_cleanup_disabled_monitoring_entities(
+            hass, entry, _UUID, UPS_MONITORING
+        ) == len(ups_entries)
+        for removed in ups_entries:
+            assert ent_reg.async_get(removed.entity_id) is None
+        for retained in retained_entries:
+            assert ent_reg.async_get(retained.entity_id) is not None
+
+
+class TestAsyncCleanupDisabledNetworkEntities:
+    """Tests for removing per-interface network records when monitoring is off."""
+
+    async def test_removes_only_per_interface_network_records_of_this_server(
+        self, hass: HomeAssistant
+    ) -> None:
+        """Remove per-interface network records, keep static and other records."""
+        from homeassistant.helpers import entity_registry as er
+        from pytest_homeassistant.common import MockConfigEntry
+
+        entry = MockConfigEntry(domain=DOMAIN, unique_id=_UUID)
+        entry.add_to_hass(hass)
+        other_entry = MockConfigEntry(domain=DOMAIN, unique_id="other-server")
+        other_entry.add_to_hass(hass)
+        ent_reg = er.async_get(hass)
+
+        network_entries = [
+            ent_reg.async_get_or_create(
+                "sensor", DOMAIN, f"{_UUID}_network_eth0_rx", config_entry=entry
+            ),
+            ent_reg.async_get_or_create(
+                "sensor", DOMAIN, f"{_UUID}_network_eth0_tx", config_entry=entry
+            ),
+            ent_reg.async_get_or_create(
+                "sensor", DOMAIN, f"{_UUID}_network_br0_speed", config_entry=entry
+            ),
+            ent_reg.async_get_or_create(
+                "sensor", DOMAIN, f"{_UUID}_network_br0_ip", config_entry=entry
+            ),
+            ent_reg.async_get_or_create(
+                "binary_sensor",
+                DOMAIN,
+                f"{_UUID}_network_bond0_link",
+                config_entry=entry,
+            ),
+        ]
+        retained_entries = [
+            # Server-level network sensor from the infra coordinator.
+            ent_reg.async_get_or_create(
+                "sensor", DOMAIN, f"{_UUID}_network_access", config_entry=entry
+            ),
+            ent_reg.async_get_or_create(
+                "sensor", DOMAIN, f"{_UUID}_cpu_usage", config_entry=entry
+            ),
+            ent_reg.async_get_or_create(
+                "sensor", DOMAIN, f"{_UUID}_ups_ups:1_battery", config_entry=entry
+            ),
+            ent_reg.async_get_or_create(
+                "sensor",
+                "other_integration",
+                f"{_UUID}_network_eth0_rx",
+                config_entry=entry,
+            ),
+            ent_reg.async_get_or_create(
+                "sensor",
+                DOMAIN,
+                "other-server_network_eth0_rx",
+                config_entry=other_entry,
+            ),
+        ]
+
+        assert async_cleanup_disabled_monitoring_entities(
+            hass, entry, _UUID, NETWORK_MONITORING
+        ) == len(network_entries)
+        for removed in network_entries:
+            assert ent_reg.async_get(removed.entity_id) is None
+        for retained in retained_entries:
+            assert ent_reg.async_get(retained.entity_id) is not None

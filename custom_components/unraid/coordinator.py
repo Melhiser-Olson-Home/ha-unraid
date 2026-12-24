@@ -5,20 +5,23 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import timedelta
-from typing import Any
+from functools import cached_property, partial
+from typing import TYPE_CHECKING
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.helpers import update_coordinator as ha_update_coordinator
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import (
     TimestampDataUpdateCoordinator,
     UpdateFailed,
 )
+from packaging.version import InvalidVersion, Version
 from unraid_api import (
+    MIN_STANDBY_SAFE_TEMPERATURE_API_VERSION,
     ServerInfo,
     SystemMetrics,
     UnraidArray,
@@ -52,17 +55,39 @@ from unraid_api.models import (
     VmDomain,
 )
 
+from .array_operation import ArrayOperation
 from .const import (
     DOCKER_POLL_INTERVAL,
+    DOCKER_UPDATE_STATUS_UNKNOWN,
     DOMAIN,
     INFRA_POLL_INTERVAL,
     STORAGE_POLL_INTERVAL,
     SYSTEM_POLL_INTERVAL,
+    UPS_BACKOFF_FAILURE_THRESHOLD,
+    UPS_BACKOFF_INTERVAL,
 )
+from .docker_entities import DockerEntityLifecycle, container_name
+from .monitoring import (
+    CONTAINER_UPDATES,
+    DOCKER_MONITORING,
+    NETWORK_MONITORING,
+    SYSTEM_TEMPERATURE_MONITORING,
+    UPS_MONITORING,
+    VM_MONITORING,
+)
+from .notification_events import NotificationEventDelivery
+from .vm_entities import VmEntityLifecycle
+
+if TYPE_CHECKING:
+    from unraid_api.models import ContainerUpdateStatus
 
 _LOGGER = logging.getLogger(__name__)
-MAX_SEEN_NOTIFICATION_IDS = 1000
-NOTIFICATION_EVENT_TYPE_CREATED = "notification_created"
+
+# UpdateFailedUnreachable was added in Home Assistant Core 2026.12.
+# Fall back to UpdateFailed on older supported releases (2026.9-2026.11).
+UpdateFailedUnreachable: type[UpdateFailed] = getattr(
+    ha_update_coordinator, "UpdateFailedUnreachable", UpdateFailed
+)
 
 
 @dataclass
@@ -80,22 +105,87 @@ class UnraidSystemData:
     network_metrics: list[NetworkMetrics] = field(default_factory=list)
     network_interfaces: list[InfoNetworkInterface] = field(default_factory=list)
     plugin_operations: list[PluginInstallOperation] = field(default_factory=list)
+    docker_inventory_generation: int = 0
+    docker_update_statuses: tuple[ContainerUpdateStatus, ...] = ()
+    vm_inventory_generation: int = 0
+    _containers_cache_ref: list[DockerContainer] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _containers_cache_len: int = field(
+        default=-1, init=False, repr=False, compare=False
+    )
+    _containers_by_name: dict[str, DockerContainer] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
+    _vms_cache_ref: list[VmDomain] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _vms_cache_len: int = field(default=-1, init=False, repr=False, compare=False)
+    _vms_by_name: dict[str, VmDomain] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
+
+    def get_container(self, name: str) -> DockerContainer | None:
+        """Return a container by normalized name using a shared per-refresh index."""
+        containers = self.containers
+        if (
+            self._containers_cache_ref is not containers
+            or self._containers_cache_len != len(containers)
+        ):
+            self._containers_by_name = {container_name(c.name): c for c in containers}
+            self._containers_cache_ref = containers
+            self._containers_cache_len = len(containers)
+        return self._containers_by_name.get(container_name(name))
+
+    def get_vm(self, name: str) -> VmDomain | None:
+        """Return a VM by exact name using a shared per-refresh index."""
+        vms = self.vms
+        if self._vms_cache_ref is not vms or self._vms_cache_len != len(vms):
+            self._vms_by_name = {vm.name: vm for vm in vms}
+            self._vms_cache_ref = vms
+            self._vms_cache_len = len(vms)
+        return self._vms_by_name.get(name)
+
+    @cached_property
+    def _unknown_docker_update_names(self) -> frozenset[str]:
+        """Index explicit unknowns, including duplicates with conflicting statuses."""
+        return frozenset(
+            container_name(status.name)
+            for status in self.docker_update_statuses
+            if status.updateStatus is None
+            or status.updateStatus.upper() == DOCKER_UPDATE_STATUS_UNKNOWN
+        )
+
+    def container_update_available(self, container: DockerContainer) -> bool | None:
+        """Use an explicit unknown status or fall back to the inventory flag."""
+        if container_name(container.name) in self._unknown_docker_update_names:
+            return None
+        return container.isUpdateAvailable
 
 
-@dataclass(frozen=True)
-class UnraidNotificationEventData:
-    """Notification event payload emitted to EventEntity listeners."""
+def find_container(data: UnraidSystemData | None, name: str) -> DockerContainer | None:
+    """Look up a container by normalized name using the shared index when available."""
+    if data is None:
+        return None
+    if isinstance(data, UnraidSystemData):
+        return data.get_container(name)
+    normalized = container_name(name)
+    for container in data.containers:
+        if container_name(container.name) == normalized:
+            return container
+    return None
 
-    event_type: str
-    notification_id: str
-    title: str
-    subject: str
-    description: str
-    timestamp: str
-    formatted_timestamp: str
-    importance: str
-    link: str
-    notification_type: str
+
+def find_vm(data: UnraidSystemData | None, name: str) -> VmDomain | None:
+    """Look up a VM by exact name using the shared index when available."""
+    if data is None:
+        return None
+    if isinstance(data, UnraidSystemData):
+        return data.get_vm(name)
+    for vm in data.vms:
+        if vm.name == name:
+            return vm
+    return None
 
 
 @dataclass
@@ -105,6 +195,7 @@ class UnraidStorageData:
     array: UnraidArray
     shares: list[Share] = field(default_factory=list)
     parity_history: list[ParityHistoryEntry] = field(default_factory=list)
+    operation: ArrayOperation = field(default_factory=ArrayOperation)
 
     # Convenience properties delegating to array
     @property
@@ -183,19 +274,64 @@ class UnraidSystemCoordinator(TimestampDataUpdateCoordinator[UnraidSystemData]):
         self._previously_unavailable = False
         # Static server info captured at setup; never re-queried on the hot path.
         self._server_info = server_info
+        # Temperature collection is safe for sleeping disks only after the API
+        # switched to standby-aware SMART reads (ADR 0005). Decide once from
+        # setup data. The system temperature monitoring option can also turn
+        # it off; the request without temperatures still has the CPU package
+        # temperature.
+        try:
+            standby_safe = Version(server_info.api_version or "") >= Version(
+                MIN_STANDBY_SAFE_TEMPERATURE_API_VERSION
+            )
+        except InvalidVersion:
+            standby_safe = False
+        temperature_option_on = SYSTEM_TEMPERATURE_MONITORING.is_enabled(
+            config_entry.options
+        )
+        self._use_temperature_metrics = standby_safe and temperature_option_on
+        _LOGGER.debug(
+            "System metrics temperature collection %s for API version %s "
+            "(system temperature monitoring option %s)",
+            "enabled" if self._use_temperature_metrics else "disabled",
+            server_info.api_version,
+            "on" if temperature_option_on else "off",
+        )
         # Docker container list is polled at DOCKER_POLL_INTERVAL rather than on
         # every system poll. Between fetches the last result is reused so docker
         # entities stay populated. async_request_docker_refresh() forces an
         # immediate re-fetch after a container control action.
         self._cached_containers: list[DockerContainer] = []
+        self._cached_docker_update_statuses: tuple[ContainerUpdateStatus, ...] = ()
         self._last_docker_refresh: float = -DOCKER_POLL_INTERVAL
         self._force_docker_refresh: bool = True
+        self._docker_inventory_generation = 0
+        self.docker_entities = DockerEntityLifecycle(
+            enabled=DOCKER_MONITORING.is_enabled(config_entry.options),
+            updates_enabled=CONTAINER_UPDATES.is_enabled(config_entry.options),
+        )
         # Cached VM list to keep the last known-good value across failed
         # optional queries.
         self._cached_vms: list[VmDomain] = []
+        self._vm_inventory_generation = 0
+        # When VM monitoring is off, the VM query never runs (#497).
+        self.vm_entities = VmEntityLifecycle(
+            enabled=VM_MONITORING.is_enabled(config_entry.options)
+        )
         # Cached UPS device list to keep the last known-good value across
         # failed optional queries.
         self._cached_ups_devices: list[UPSDevice] = []
+        # When UPS monitoring is off, the UPS query never runs (#469).
+        self.ups_monitoring_enabled = UPS_MONITORING.is_enabled(config_entry.options)
+        # UPS query backoff state (see _query_ups_if_due).
+        self._ups_seen = False
+        self._ups_consecutive_failures = 0
+        self._last_ups_query: float | None = None
+        # When network monitoring is off, neither per-interface network query
+        # runs (#491). On the server each one enumerates every interface,
+        # which is expensive on hosts with many Docker veth/bridge interfaces.
+        self.network_monitoring_enabled = NETWORK_MONITORING.is_enabled(
+            config_entry.options
+        )
         # Cached network metrics list to keep the last known-good value across
         # failed optional queries.
         self._cached_network_metrics: list[NetworkMetrics] = []
@@ -209,361 +345,27 @@ class UnraidSystemCoordinator(TimestampDataUpdateCoordinator[UnraidSystemData]):
         # False if failed).
         self._optional_query_status: dict[str, bool] = {
             "containers": True,
+            "container_update_statuses": True,
             "vms": True,
             "ups_devices": True,
             "network_metrics": True,
             "network_interfaces": True,
             "plugin_operations": True,
         }
-        self._event_listeners: dict[
-            str, list[Callable[[UnraidNotificationEventData], None]]
-        ] = {}
-        self._seen_notification_store = Store[dict[str, list[str]]](
-            hass,
-            version=1,
-            key=f"{DOMAIN}.{config_entry.entry_id}.notifications",
-        )
-        self._seen_notification_ids: set[str] = set()
-        self._seen_ids_loaded = False
-        self._notification_ids_baselined = False
-
-    def async_add_event_listener(
-        self,
-        callback: Callable[[UnraidNotificationEventData], None],
-        target_event_id: str,
-    ) -> Callable[[], None]:
-        """Register an event callback for a specific event type."""
-        listeners = self._event_listeners.setdefault(target_event_id, [])
-        listeners.append(callback)
-
-        def _remove_listener() -> None:
-            if target_event_id not in self._event_listeners:
-                return
-            self._event_listeners[target_event_id] = [
-                listener
-                for listener in self._event_listeners[target_event_id]
-                if listener != callback
-            ]
-            if not self._event_listeners[target_event_id]:
-                self._event_listeners.pop(target_event_id, None)
-
-        return _remove_listener
-
-    def _async_notify_event_listeners(
-        self, event_data: UnraidNotificationEventData
-    ) -> None:
-        """Notify listeners about a newly detected event."""
-        for callback in self._event_listeners.get(event_data.event_type, []):
-            try:
-                callback(event_data)
-            except Exception:
-                _LOGGER.exception(
-                    "Error calling notification event listener for %s on %s",
-                    event_data.event_type,
-                    self._server_name,
-                )
-
-    async def _async_load_seen_notification_ids(self) -> None:
-        """Load persisted seen notification IDs once."""
-        if self._seen_ids_loaded:
-            return
-
-        try:
-            stored_data = await self._seen_notification_store.async_load()
-        except Exception as err:  # noqa: BLE001
-            _LOGGER.warning(
-                "Failed to load seen notification IDs for %s: %s",
-                self._server_name,
-                err,
-            )
-            self._seen_ids_loaded = True
-            return
-
-        seen_ids = stored_data.get("seen_ids", []) if stored_data else []
-        self._seen_notification_ids = set(seen_ids[:MAX_SEEN_NOTIFICATION_IDS])
-        _LOGGER.debug(
-            "Loaded %d seen notification IDs for %s",
-            len(self._seen_notification_ids),
-            self._server_name,
-        )
-        self._seen_ids_loaded = True
-
-    async def _async_save_seen_notification_ids(self) -> None:
-        """Persist trimmed seen notification IDs."""
-        sorted_ids = sorted(self._seen_notification_ids)
-        trimmed_ids = sorted_ids[-MAX_SEEN_NOTIFICATION_IDS:]
-        self._seen_notification_ids = set(trimmed_ids)
-        try:
-            await self._seen_notification_store.async_save({"seen_ids": trimmed_ids})
-        except Exception as err:  # noqa: BLE001
-            _LOGGER.warning(
-                "Failed to save seen notification IDs for %s: %s",
-                self._server_name,
-                err,
-            )
-            return
-
-        _LOGGER.debug(
-            "Saved %d seen notification IDs for %s",
-            len(self._seen_notification_ids),
-            self._server_name,
-        )
-
-    @staticmethod
-    def _normalize_notification_response(response: Any) -> list[Any]:
-        """Normalize notification responses into a list of notification records."""
-        if response is None:
-            return []
-
-        if isinstance(response, dict):
-            return list(response.get("list") or [])
-
-        model_list = getattr(response, "list", None)
-        if model_list is not None:
-            return list(model_list or [])
-
-        if isinstance(response, list):
-            return response
-
-        if isinstance(response, tuple):
-            return list(response)
-
-        _LOGGER.debug(
-            "Ignoring unexpected notification response type: %s",
-            type(response).__name__,
-        )
-        return []
-
-    @staticmethod
-    def _notification_response_shape(response: Any) -> str:
-        """Return a compact response shape string for debug logging."""
-        if isinstance(response, dict):
-            list_value = response.get("list")
-            list_count = len(list_value) if isinstance(list_value, list) else "n/a"
-            return (
-                f"dict(keys={sorted(response.keys())}, "
-                f"list_type={type(list_value).__name__}, list_count={list_count})"
-            )
-
-        if isinstance(response, list):
-            return f"list(len={len(response)})"
-
-        return type(response).__name__
-
-    async def _async_get_unread_notifications(self) -> list[Any]:
-        """Fetch unread notifications via available API wrapper methods."""
-        _LOGGER.debug("Polling unread notifications for %s", self._server_name)
-        # Duck-typed lookup: typed_get_notifications is a future unraid-api
-        # API; current releases expose get_notifications. getattr keeps the
-        # fallback chain explicit for the type checker.
-        typed_get_notifications = getattr(
-            self.api_client, "typed_get_notifications", None
-        )
-        try:
-            if typed_get_notifications is not None:
-                response = await typed_get_notifications(
-                    notification_type="UNREAD",
-                    offset=0,
-                    limit=200,
-                )
-                _LOGGER.debug(
-                    "Unread notifications API path=typed_get_notifications shape=%s"
-                    " for %s",
-                    self._notification_response_shape(response),
-                    self._server_name,
-                )
-                notification_list = self._normalize_notification_response(response)
-                _LOGGER.debug(
-                    "Extracted %d unread notification records for %s via typed API",
-                    len(notification_list),
-                    self._server_name,
-                )
-                return notification_list
-
-            if hasattr(self.api_client, "get_notifications"):
-                response = await self.api_client.get_notifications(
-                    notification_type="UNREAD",
-                    offset=0,
-                    limit=200,
-                )
-                _LOGGER.debug(
-                    "Unread notifications API path=get_notifications shape=%s for %s",
-                    self._notification_response_shape(response),
-                    self._server_name,
-                )
-                notification_list = self._normalize_notification_response(response)
-                _LOGGER.debug(
-                    "Extracted %d unread notification records for %s via API",
-                    len(notification_list),
-                    self._server_name,
-                )
-                return notification_list
-        except (UnraidAPIError, UnraidConnectionError, UnraidTimeoutError) as err:
-            _LOGGER.error(
-                "Failed to poll unread notifications for %s: %s",
-                self._server_name,
-                err,
-            )
-            raise
-
-        _LOGGER.debug(
-            "Notification list API is not available on UnraidClient for %s",
-            self._server_name,
-        )
-        return []
-
-    @staticmethod
-    def _notification_field(notification: Any, key: str) -> Any:
-        """Return a notification field from model or dict payloads."""
-        if isinstance(notification, dict):
-            return notification.get(key)
-        return getattr(notification, key, None)
-
-    @staticmethod
-    def _to_notification_event_data(
-        notification: Any,
-    ) -> UnraidNotificationEventData | None:
-        """Convert unread notification payload to event data."""
-        notification_id = UnraidSystemCoordinator._notification_field(
-            notification, "id"
-        )
-        if not notification_id:
-            return None
-
-        timestamp = UnraidSystemCoordinator._notification_field(
-            notification, "timestamp"
-        )
-        if not timestamp:
-            return None
-
-        formatted_timestamp = UnraidSystemCoordinator._notification_field(
-            notification, "formattedTimestamp"
-        )
-        notification_type = UnraidSystemCoordinator._notification_field(
-            notification, "type"
-        )
-
-        return UnraidNotificationEventData(
-            event_type=NOTIFICATION_EVENT_TYPE_CREATED,
-            notification_id=str(notification_id),
-            title=str(
-                UnraidSystemCoordinator._notification_field(notification, "title") or ""
+        self.notification_events = NotificationEventDelivery(
+            read_unread=partial(
+                api_client.typed_get_notifications,
+                notification_type="UNREAD",
+                limit=200,
+                offset=0,
             ),
-            subject=str(
-                UnraidSystemCoordinator._notification_field(notification, "subject")
-                or ""
+            store=Store[dict[str, list[str]]](
+                hass,
+                version=1,
+                key=f"{DOMAIN}.{config_entry.entry_id}.notifications",
             ),
-            description=str(
-                UnraidSystemCoordinator._notification_field(notification, "description")
-                or ""
-            ),
-            timestamp=str(timestamp or ""),
-            formatted_timestamp=str(formatted_timestamp or ""),
-            importance=str(
-                UnraidSystemCoordinator._notification_field(notification, "importance")
-                or ""
-            ),
-            link=str(
-                UnraidSystemCoordinator._notification_field(notification, "link") or ""
-            ),
-            notification_type=str(notification_type or "UNREAD"),
+            server_name=server_name,
         )
-
-    def _collect_unread_notifications_by_id(
-        self, notifications: list[Any]
-    ) -> dict[str, Any]:
-        """Extract and validate unread notification records by id."""
-        unread_by_id: dict[str, Any] = {}
-        for notification in notifications:
-            notification_id = self._notification_field(notification, "id")
-            notification_type = str(
-                self._notification_field(notification, "type") or ""
-            )
-            if not notification_id:
-                _LOGGER.warning(
-                    "Skipping notification without ID on %s", self._server_name
-                )
-                continue
-
-            if notification_type.upper() != "UNREAD":
-                continue
-
-            timestamp = self._notification_field(notification, "timestamp")
-            if not timestamp:
-                _LOGGER.warning(
-                    "Skipping notification %s without timestamp on %s",
-                    notification_id,
-                    self._server_name,
-                )
-                continue
-            unread_by_id[str(notification_id)] = notification
-        return unread_by_id
-
-    def _emit_single_notification_event(self, notification: Any) -> bool:
-        """Emit notification event for a single notification record."""
-        event_data = self._to_notification_event_data(notification)
-        if event_data is None:
-            notification_id = self._notification_field(notification, "id")
-            _LOGGER.warning(
-                "Skipping invalid notification payload on %s: id=%s",
-                self._server_name,
-                notification_id,
-            )
-            return False
-
-        try:
-            self._async_notify_event_listeners(event_data)
-        except Exception:
-            _LOGGER.exception(
-                "Failed to emit notification event for %s on %s",
-                event_data.notification_id,
-                self._server_name,
-            )
-            return False
-
-        _LOGGER.info(
-            "Emitted Unraid notification event %s (%s) at %s",
-            event_data.notification_id,
-            event_data.title,
-            event_data.timestamp,
-        )
-        self._seen_notification_ids.add(event_data.notification_id)
-        return True
-
-    async def _async_process_notification_events(self) -> None:
-        """Detect new unread notifications and notify listeners."""
-        await self._async_load_seen_notification_ids()
-
-        notifications = await self._async_get_unread_notifications()
-        unread_by_id = self._collect_unread_notifications_by_id(notifications)
-
-        unread_ids = set(unread_by_id)
-        if not self._notification_ids_baselined:
-            self._seen_notification_ids = set(unread_ids)
-            self._notification_ids_baselined = True
-            await self._async_save_seen_notification_ids()
-            return
-
-        unseen_ids = unread_ids - self._seen_notification_ids
-        if not unseen_ids:
-            return
-
-        unseen_notifications = [
-            unread_by_id[notification_id] for notification_id in unseen_ids
-        ]
-        unseen_notifications.sort(
-            key=lambda notification: str(
-                self._notification_field(notification, "timestamp") or ""
-            )
-        )
-
-        emitted_any = False
-        for notification in unseen_notifications:
-            if self._emit_single_notification_event(notification):
-                emitted_any = True
-
-        if emitted_any:
-            await self._async_save_seen_notification_ids()
 
     async def _query_optional_docker(self) -> list[DockerContainer] | None:
         """
@@ -579,13 +381,39 @@ class UnraidSystemCoordinator(TimestampDataUpdateCoordinator[UnraidSystemData]):
         spikes on the Unraid server (#237). The safe variant returns every
         field this integration consumes.
 
+        When Docker monitoring is off, no query runs and the result is [].
+
         """
+        if not self.docker_entities.enabled:
+            # A successful empty inventory (ADR 0004). Setup already removed
+            # the Docker entities (DOCKER_MONITORING, through
+            # async_cleanup_disabled_monitoring_entities).
+            return []
         try:
             return await self.api_client.typed_get_containers_safe()
         except UnraidAuthenticationError:
             raise
         except (UnraidAPIError, UnraidConnectionError, UnraidTimeoutError) as err:
             _LOGGER.debug("Docker data not available: %s", err)
+            return None
+
+    async def _query_optional_container_update_statuses(
+        self,
+    ) -> list[ContainerUpdateStatus] | None:
+        """
+        Fetch WebGUI update statuses when the optional API field is available.
+
+        When Docker monitoring or container updates are off, no query runs
+        and the result is [] (a successful empty inventory, ADR 0004).
+        """
+        if not self.docker_entities.updates_enabled:
+            return []
+        try:
+            return await self.api_client.get_container_update_statuses()
+        except UnraidAuthenticationError:
+            raise
+        except UnraidAPIError as err:
+            _LOGGER.debug("Container update statuses not available: %s", err)
             return None
 
     async def _query_optional_vms(self) -> list[VmDomain] | None:
@@ -597,6 +425,11 @@ class UnraidSystemCoordinator(TimestampDataUpdateCoordinator[UnraidSystemData]):
             or None if the query failed.
 
         """
+        if not self.vm_entities.enabled:
+            # A successful empty inventory. Setup already removed the per-VM
+            # entities (VM_MONITORING, through
+            # async_cleanup_disabled_monitoring_entities).
+            return []
         try:
             return await self.api_client.typed_get_vms()
         except UnraidAuthenticationError:
@@ -615,12 +448,81 @@ class UnraidSystemCoordinator(TimestampDataUpdateCoordinator[UnraidSystemData]):
 
         """
         try:
-            return await self.api_client.typed_get_ups_devices()
+            result = await self.api_client.typed_get_ups_devices()
         except UnraidAuthenticationError:
             raise
-        except (UnraidAPIError, UnraidConnectionError, UnraidTimeoutError) as err:
+        except (UnraidConnectionError, UnraidTimeoutError) as err:
+            # Transient transport failure: not counted toward the UPS backoff.
             _LOGGER.debug("UPS data not available: %s", err)
             return None
+        except UnraidAPIError as err:
+            # The server rejected the query (for example, no UPS daemon runs).
+            _LOGGER.debug("UPS data not available: %s", err)
+            self._ups_consecutive_failures += 1
+            if self._ups_consecutive_failures == UPS_BACKOFF_FAILURE_THRESHOLD and (
+                not self._ups_seen
+            ):
+                _LOGGER.debug(
+                    "UPS query failed %d times for %s with no UPS seen; "
+                    "retrying every %d seconds",
+                    self._ups_consecutive_failures,
+                    self._server_name,
+                    UPS_BACKOFF_INTERVAL,
+                )
+            return None
+
+        self._ups_consecutive_failures = 0
+        if result:
+            self._ups_seen = True
+        return result
+
+    @property
+    def _ups_backoff_active(self) -> bool:
+        """Return True if the UPS query runs at the slower backoff cadence."""
+        return (
+            not self._ups_seen
+            and self._ups_consecutive_failures >= UPS_BACKOFF_FAILURE_THRESHOLD
+        )
+
+    def request_ups_query(self) -> None:
+        """Make the next system poll query UPS devices, also during backoff."""
+        self._last_ups_query = None
+
+    async def _query_ups_if_due(self) -> list[UPSDevice] | None:
+        """
+        Query UPS devices, with a slower cadence for servers without a UPS.
+
+        A server with no UPS daemon rejects each upsDevices query, and the
+        Unraid API logs each rejection as an error with a stack trace. After
+        UPS_BACKOFF_FAILURE_THRESHOLD consecutive rejections with no UPS seen
+        since setup, query only every UPS_BACKOFF_INTERVAL seconds, or at the
+        next poll after request_ups_query(). Connection errors and timeouts
+        do not count. When a UPS was seen, the query runs on each poll.
+
+        When UPS monitoring is off, no query runs and the result is empty.
+
+        Returns:
+            Same as _query_optional_ups(). Also None when the query is skipped
+            during backoff, and [] when UPS monitoring is off.
+
+        """
+        if not self.ups_monitoring_enabled:
+            # A successful empty inventory. Setup already removed the UPS
+            # entities (UPS_MONITORING, through
+            # async_cleanup_disabled_monitoring_entities), so stale-entity
+            # cleanup has nothing to remove for UPS.
+            return []
+
+        now = time.monotonic()
+        if (
+            self._ups_backoff_active
+            and self._last_ups_query is not None
+            and now - self._last_ups_query < UPS_BACKOFF_INTERVAL
+        ):
+            return None
+
+        self._last_ups_query = now
+        return await self._query_optional_ups()
 
     async def _query_optional_network_metrics(self) -> list[NetworkMetrics] | None:
         """
@@ -634,7 +536,14 @@ class UnraidSystemCoordinator(TimestampDataUpdateCoordinator[UnraidSystemData]):
         UnraidAPIError from the library's capability check, which is cheap
         after the first call because capabilities are cached.
 
+        When network monitoring is off, no query runs and the result is [].
+
         """
+        if not self.network_monitoring_enabled:
+            # A successful empty inventory. Setup already removed the network
+            # entities (NETWORK_MONITORING, through
+            # async_cleanup_disabled_monitoring_entities).
+            return []
         try:
             return await self.api_client.get_network_metrics()
         except UnraidAuthenticationError:
@@ -651,8 +560,11 @@ class UnraidSystemCoordinator(TimestampDataUpdateCoordinator[UnraidSystemData]):
 
         Returns:
             list[InfoNetworkInterface] on success, or None if the query failed.
+            [] when network monitoring is off; no query runs then.
 
         """
+        if not self.network_monitoring_enabled:
+            return []
         try:
             return await self.api_client.typed_get_network_interfaces()
         except UnraidAuthenticationError:
@@ -720,7 +632,7 @@ class UnraidSystemCoordinator(TimestampDataUpdateCoordinator[UnraidSystemData]):
         await self.api_client.restart_container(container_id)
 
     async def async_pause_container(self, container_id: str) -> None:
-        """Pause (freeze) a Docker container."""
+        """Pause a running Docker container."""
         await self.api_client.pause_container(container_id)
 
     async def async_unpause_container(self, container_id: str) -> None:
@@ -808,14 +720,17 @@ class UnraidSystemCoordinator(TimestampDataUpdateCoordinator[UnraidSystemData]):
             time.monotonic() - self._last_docker_refresh >= DOCKER_POLL_INTERVAL
         )
         if fetch_docker:
+            # Consume this request before I/O so a newer request can queue a refresh.
+            self._force_docker_refresh = False
             (
-                (docker_result, vms_result, ups_result, mover_active),
+                (docker_result, update_statuses, vms_result, ups_result, mover_active),
                 (network_result, network_ifaces_result, plugin_ops_result),
             ) = await asyncio.gather(
                 asyncio.gather(
                     self._query_optional_docker(),
+                    self._query_optional_container_update_statuses(),
                     self._query_optional_vms(),
-                    self._query_optional_ups(),
+                    self._query_ups_if_due(),
                     self._query_optional_mover_status(),
                 ),
                 asyncio.gather(
@@ -827,8 +742,13 @@ class UnraidSystemCoordinator(TimestampDataUpdateCoordinator[UnraidSystemData]):
             self._optional_query_status["containers"] = docker_result is not None
             if docker_result is not None:
                 self._cached_containers = docker_result
+                self._docker_inventory_generation += 1
+            self._optional_query_status["container_update_statuses"] = (
+                update_statuses is not None
+            )
+            if update_statuses is not None:
+                self._cached_docker_update_statuses = tuple(update_statuses)
             self._last_docker_refresh = time.monotonic()
-            self._force_docker_refresh = False
         else:
             (
                 vms_result,
@@ -839,7 +759,7 @@ class UnraidSystemCoordinator(TimestampDataUpdateCoordinator[UnraidSystemData]):
                 plugin_ops_result,
             ) = await asyncio.gather(
                 self._query_optional_vms(),
-                self._query_optional_ups(),
+                self._query_ups_if_due(),
                 self._query_optional_mover_status(),
                 self._query_optional_network_metrics(),
                 self._query_optional_network_interfaces(),
@@ -849,6 +769,7 @@ class UnraidSystemCoordinator(TimestampDataUpdateCoordinator[UnraidSystemData]):
         self._optional_query_status["vms"] = vms_result is not None
         if vms_result is not None:
             self._cached_vms = vms_result
+            self._vm_inventory_generation += 1
 
         self._optional_query_status["ups_devices"] = ups_result is not None
         if ups_result is not None:
@@ -897,11 +818,14 @@ class UnraidSystemCoordinator(TimestampDataUpdateCoordinator[UnraidSystemData]):
         _LOGGER.debug("Starting system data update")
         try:
             # Phase 1: Required calls — run concurrently.
-            # NOTE: Use get_system_metrics_safe() to avoid querying individual disk
-            # temperatures (metrics.temperature.sensors), which invokes smartctl and
-            # wakes sleeping disks on every 30s poll.
+            # Older/unknown APIs must omit temperature queries to preserve standby.
+            get_metrics = (
+                self.api_client.get_system_metrics
+                if self._use_temperature_metrics
+                else self.api_client.get_system_metrics_safe
+            )
             metrics, notifications = await asyncio.gather(
-                self.api_client.get_system_metrics_safe(),
+                get_metrics(),
                 self.api_client.get_notification_overview(),
             )
             info = self._server_info
@@ -927,7 +851,7 @@ class UnraidSystemCoordinator(TimestampDataUpdateCoordinator[UnraidSystemData]):
             _LOGGER.debug("System data update completed successfully")
 
             try:
-                await self._async_process_notification_events()
+                await self.notification_events.async_reconcile()
             except (UnraidAPIError, UnraidConnectionError, UnraidTimeoutError) as err:
                 _LOGGER.debug(
                     "Skipping notification event processing due to API issue: %s",
@@ -953,6 +877,9 @@ class UnraidSystemCoordinator(TimestampDataUpdateCoordinator[UnraidSystemData]):
                 network_metrics=network_metrics,
                 network_interfaces=network_interfaces,
                 plugin_operations=plugin_operations,
+                docker_inventory_generation=self._docker_inventory_generation,
+                docker_update_statuses=self._cached_docker_update_statuses,
+                vm_inventory_generation=self._vm_inventory_generation,
             )
 
         except UnraidAuthenticationError as err:
@@ -964,8 +891,7 @@ class UnraidSystemCoordinator(TimestampDataUpdateCoordinator[UnraidSystemData]):
         except (UnraidConnectionError, UnraidTimeoutError, RuntimeError) as err:
             self._previously_unavailable = True
             msg = f"Connection error: {err}"
-            _LOGGER.exception("System data update failed: %s", msg)
-            raise UpdateFailed(msg) from err
+            raise UpdateFailedUnreachable(msg) from err
         except UnraidAPIError as err:
             self._previously_unavailable = True
             msg = f"API error: {err}"
@@ -1043,6 +969,16 @@ class UnraidStorageCoordinator(TimestampDataUpdateCoordinator[UnraidStorageData]
             _LOGGER.debug("Parity history not available: %s", err)
             return []
 
+    async def _query_optional_operation_vars(self) -> Vars | None:
+        """Fetch the current operation variables without caching failed reads."""
+        try:
+            return await self.api_client.typed_get_vars()
+        except UnraidAuthenticationError:
+            raise
+        except UnraidAPIError as err:
+            _LOGGER.debug("Array operation data not available: %s", err)
+            return None
+
     # Action wrappers for entity control operations
     async def async_start_array(self) -> None:
         """Start the Unraid array."""
@@ -1097,9 +1033,10 @@ class UnraidStorageCoordinator(TimestampDataUpdateCoordinator[UnraidStorageData]
             array = await self.api_client.typed_get_array()
 
             # Phase 2: Optional queries — run concurrently; each fails gracefully
-            shares_result, parity_history = await asyncio.gather(
+            shares_result, parity_history, variables = await asyncio.gather(
                 self._query_optional_shares(),
                 self._query_optional_parity_history(),
+                self._query_optional_operation_vars(),
             )
             self._optional_query_status["shares"] = shares_result is not None
             if shares_result is not None:
@@ -1117,6 +1054,9 @@ class UnraidStorageCoordinator(TimestampDataUpdateCoordinator[UnraidStorageData]
                 array=array,
                 shares=self._cached_shares,
                 parity_history=parity_history,
+                operation=ArrayOperation.from_snapshot(
+                    variables, array.parityCheckStatus
+                ),
             )
 
         except UnraidAuthenticationError as err:
@@ -1126,7 +1066,7 @@ class UnraidStorageCoordinator(TimestampDataUpdateCoordinator[UnraidStorageData]
         # RuntimeError: catch aiohttp session-closed errors during HA shutdown
         except (UnraidConnectionError, UnraidTimeoutError, RuntimeError) as err:
             self._previously_unavailable = True
-            raise UpdateFailed(f"Connection error: {err}") from err
+            raise UpdateFailedUnreachable(f"Connection error: {err}") from err
         except UnraidAPIError as err:
             self._previously_unavailable = True
             raise UpdateFailed(f"API error: {err}") from err
@@ -1339,7 +1279,7 @@ class UnraidInfraCoordinator(TimestampDataUpdateCoordinator[UnraidInfraData]):
         # RuntimeError: catch aiohttp session-closed errors during HA shutdown
         except (UnraidConnectionError, UnraidTimeoutError, RuntimeError) as err:
             self._previously_unavailable = True
-            raise UpdateFailed(f"Connection error: {err}") from err
+            raise UpdateFailedUnreachable(f"Connection error: {err}") from err
         except UnraidAPIError as err:
             self._previously_unavailable = True
             raise UpdateFailed(f"API error: {err}") from err
